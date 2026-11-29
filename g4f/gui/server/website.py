@@ -38,6 +38,18 @@ _latest_version_cache: tuple[float, str] | None = None
 _LATEST_VERSION_TTL: float = 300.0
 
 
+# The chat-page bootstrap lives in a Flask-free helper module so lightweight
+# tools and min-requirement unit tests can use it without installing the GUI
+# extras. Re-exported here to keep the website API unchanged.
+from .mobile_bootstrap import (
+    _MOBILE_MCP_BOOTSTRAP,
+    inject_mobile_mcp_bootstrap,
+    mobile_mcp_enabled,
+    mobile_mcp_origin,
+    with_mobile_mcp_bootstrap,
+)
+
+
 def redirect_home():
     return redirect("/chat/")
 
@@ -733,7 +745,7 @@ class Website:
 
     def _chat(self, filename=""):
         filename = f"chat/{filename}" if filename else "chat/index"
-        return render(filename)
+        return with_mobile_mcp_bootstrap(render(filename), filename)
 
     def _private(self, filename=""):
         filename = f"private/{filename}" if filename else "private/index"
