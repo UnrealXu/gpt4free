@@ -114,9 +114,10 @@ def prepare_context(context: Path, abi: str, rootfs_archive: Path,
     source.mkdir()
     shutil.copytree(REPO_ROOT / "g4f", source / "g4f",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
-    for name in ("setup.py", "README.md", "requirements.txt"):
+    for name in ("setup.py", "README.md"):
         shutil.copy2(REPO_ROOT / name, source / name)
-
+    for file in REPO_ROOT.glob("*.txt"):
+        shutil.copy2(file, source / file.name)
     packages = " ".join(config["packages"])
     pip_specs = " ".join(config["pip"])
     (context / "Dockerfile").write_text(
