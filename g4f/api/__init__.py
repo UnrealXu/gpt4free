@@ -337,10 +337,13 @@ def _save_har_entry(
     body back from disk without keeping every body in memory.
     """
     try:
+        method = str(entry.get('method', 'GET')).lower()
+        if method != "post":
+            return None
         now = time.time()
         day_dir = _get_har_log_dir()
         ts = time.strftime("%H-%M-%S", time.gmtime(now)) + f"-{int((now % 1) * 1000):03d}"
-        base = f"{ts}_{str(entry.get('method', 'GET')).lower()}_{entry.get('status')}"
+        base = f"{ts}_{method}_{entry.get('status')}"
         path = os.path.join(day_dir, f"{base}.har")
         suffix = 1
         while os.path.exists(path):
@@ -616,6 +619,13 @@ from ..proxy.constants import (
     _PROXY_MAX_BODY_SIZE,
     _PROXY_JSON_CONTENT_TYPES,
 )
+
+PROXY_ALLOWED_HOSTS = {
+    "api.kilo.ai",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+}
+
 
 def create_app():
     app = FastAPI(
@@ -3135,10 +3145,6 @@ class Api:
             import aiohttp
 
             path = f"https://{path}"
-            if not is_safe_url(path):
-                return ErrorResponse.from_message(
-                    "Invalid or disallowed proxy URL", HTTP_400_BAD_REQUEST
-                )
             if request.method not in _PROXY_ALLOWED_METHODS:
                 return ErrorResponse.from_message(
                     "Method not allowed", HTTP_403_FORBIDDEN
@@ -3154,6 +3160,22 @@ class Api:
                     "Request body too large", HTTP_413_CONTENT_TOO_LARGE
                 )
             target_url = f"{path}?{request.url.query}" if request.url.query else path
+            try:
+                target_host = (urlsplit(target_url).hostname or "").lower()
+            except ValueError:
+                return ErrorResponse.from_message(
+                    "Invalid or disallowed proxy URL", HTTP_400_BAD_REQUEST
+                )
+            allowed_hosts = PROXY_ALLOWED_HOSTS | {
+                host.strip().lower()
+                for host in os.environ.get("G4F_PROXY_ALLOWED_HOSTS", "").split(",")
+                if host.strip()
+            }
+            if not target_host or target_host not in allowed_hosts or not is_safe_url(target_url):
+                return ErrorResponse.from_message(
+                    "Invalid or disallowed proxy URL", HTTP_400_BAD_REQUEST
+                )
+
             headers = {
                 key: value
                 for key, value in request.headers.items()

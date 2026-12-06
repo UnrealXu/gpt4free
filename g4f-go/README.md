@@ -250,16 +250,16 @@ with `g4f-go sandbox --desktop --app TOOL`.
 needed (without opening a browser) and runs `sandbox-cli` inside it, for
 example `g4f-go sandbox-cli settings` or `g4f-go sandbox-cli hosts`.
 
-The launcher uses Docker when it is installed and falls back to Podman. If
-neither CLI is present, `g4f-go sandbox` first offers to install
-[Kiri](https://github.com/libracoder/kiri) (a lightweight, Docker-compatible
-container engine for macOS, Windows and Linux); a declined or failed Kiri
-install falls back to installing Podman with the host package manager
-(`apt`, `dnf`, `pacman`, `zypper`, `apk`, Homebrew, `winget`, Chocolatey
-or Scoop). Set `G4F_SANDBOX_INSTALL_KIRI=0` to disable the Kiri offer and
-`G4F_SANDBOX_INSTALL_PODMAN=0` to disable the Podman install. Pass
-`--engine kiri` to use Kiri explicitly. The full launcher options and
-environment variables are available with `g4f-go sandbox help` and in the
+The launcher prefers [Kiri](https://github.com/libracoder/kiri) (a lightweight,
+Docker-compatible container engine for macOS, Windows and Linux) as the default
+container engine, then falls back to Docker or Podman when Kiri is unavailable.
+If no engine is installed, `g4f-go sandbox` installs Kiri automatically (opt out
+with `G4F_SANDBOX_INSTALL_KIRI=0`); if Kiri install fails it falls back to
+installing Podman with the host package manager (`apt`, `dnf`, `pacman`,
+`zypper`, `apk`, Homebrew, `winget`, Chocolatey or Scoop; disable with
+`G4F_SANDBOX_INSTALL_PODMAN=0`). Pass `--engine kiri|docker|podman` to select an
+engine explicitly. The full launcher options and environment variables are
+available with `g4f-go sandbox help` and in the
 [sandbox desktop documentation](../docs/sandbox-desktop.md).
 
 On **Termux/Android** the launcher selects [udocker](https://github.com/indigo-dc/udocker)
@@ -296,7 +296,8 @@ prints the bearer token from `~/.pi/agent/token`. The daemon stays in the
 foreground until Ctrl-C, and logs to `~/.pi/agent/pi-freeflow.log`. Existing
 OMP/Pi installs are reused when present; otherwise the package is installed
 with `npm` or Bun. Node.js >= 22.19 is preferred; Bun >= 1.0 runs the
-TypeScript daemon when Node.js is unavailable or too old. Set
+TypeScript daemon when Node.js is unavailable or too old. In the sandbox,
+`sandbox-cli ensure_nodejs` installs a supported Node.js and npm. Set
 `G4F_FREEFLOW_HOME` to move the private install, or
 `PI_FREEFLOW_DATA_DIR`/`PI_FREEFLOW_PORT` to match the extension's own settings.
 
