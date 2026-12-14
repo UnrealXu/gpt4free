@@ -20,6 +20,7 @@ from typing import Generator
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
 
+from ...providers.retry_after import retry_after_header
 from ...proxy.constants import (
     _PROXY_DROP_REQUEST_HEADERS,
     _PROXY_DROP_RESPONSE_HEADERS,
@@ -62,7 +63,7 @@ except ImportError:
     has_crypto = False
 
 from ...client import Client
-from ...providers.asyncio import to_sync_generator
+from ...providers.asyncio import run_async, to_sync_generator
 from ...providers.response import (
     FinishReason,
     AudioResponse,
@@ -92,7 +93,8 @@ from ...image import (
     MEDIA_TYPE_MAP,
     is_safe_url as _is_safe_url,
 )
-from ...config import AppConfig, DEFAULT_TIMEOUT
+from ... import debug
+from ...config import DEFAULT_TIMEOUT
 from ...cookies import get_cookies_dir
 from ...image.copy_images import (
     secure_filename,
@@ -105,6 +107,19 @@ from ...version import utils as version_utils
 from .api import Api
 
 logger = logging.getLogger(__name__)
+
+
+def _log_exception(exception: Exception) -> None:
+    """Log an exception, keeping rate limits out of the logging output.
+
+    RateLimitError is an expected provider outcome (HTTP 429), not a
+    server fault, so it goes to debug.error instead of logger.exception
+    with its traceback.
+    """
+    if isinstance(exception, RateLimitError):
+        debug.error(exception)
+    else:
+        logger.exception(exception)
 storage = FileStorage()
 
 
@@ -237,7 +252,7 @@ class Backend_Api(Api):
                 storage.set(cache_key, listing)
                 return jsonify(listing)
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return jsonify({"error": {"message": "Failed to list providers"}}), 500
 
         @app.route("/backend-api/v2/webmcp/tools", methods=["GET", "POST"])
@@ -275,7 +290,7 @@ class Backend_Api(Api):
                     return jsonify({"jsonrpc": "2.0", "id": req_id, "error": resp.error}), 400
                 return jsonify({"jsonrpc": "2.0", "id": req_id, "result": resp.result})
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return jsonify({"error": {"message": str(e)}}), 500
 
         @app.route("/backend-api/v2/models", methods=["GET"])
@@ -292,7 +307,7 @@ class Backend_Api(Api):
             except MissingAuthError as e:
                 return jsonify({"error": {"message": "Authentication required"}}), 401
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return jsonify({"error": {"message": "Failed to get provider models"}}), 500
             return jsonify(response)
 
@@ -329,10 +344,10 @@ class Backend_Api(Api):
             # Github Copilot device flow: start/poll actions
             if hasattr(provider_class, "oauth_start") and action == "start":
                 try:
-                    result = asyncio.run(provider_class.oauth_start())
+                    result = run_async(provider_class.oauth_start())
                     return jsonify(result), 200
                 except Exception as e:
-                    logger.exception(e)
+                    _log_exception(e)
                     return jsonify({"error": {"message": "Authentication start failed"}}), 500
 
             if hasattr(provider_class, "oauth_poll") and action == "poll":
@@ -349,19 +364,19 @@ class Backend_Api(Api):
                         400,
                     )
                 try:
-                    result = asyncio.run(provider_class.oauth_poll(device_code))
+                    result = run_async(provider_class.oauth_poll(device_code))
                     return jsonify(result), 200
                 except Exception as e:
-                    logger.exception(e)
+                    _log_exception(e)
                     return jsonify({"error": {"message": "OAuth poll failed"}}), 500
 
             # Fallback: provider.login (blocking) for interactive login flows
             if hasattr(provider_class, "login"):
                 try:
-                    asyncio.run(provider_class.login())
+                    run_async(provider_class.login())
                     return jsonify({"status": "success"}), 200
                 except Exception as e:
-                    logger.exception(e)
+                    _log_exception(e)
                     return jsonify({"error": {"message": "Login failed"}}), 500
 
             return (
@@ -389,7 +404,7 @@ class Backend_Api(Api):
             try:
                 json_data = json.loads(json_data)
             except json.JSONDecodeError as e:
-                logger.exception(e)
+                _log_exception(e)
                 return jsonify({"error": {"message": "Invalid JSON data"}}), 400
             if "proxy" in json_data:
                 del json_data["proxy"]
@@ -706,7 +721,7 @@ class Backend_Api(Api):
             except NotImplementedError as e:
                 return jsonify({"error": {"message": "Quota check not supported"}}), 501
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return jsonify({"error": {"message": "Failed to retrieve quota"}}), 500
 
         @app.route("/backend-api/v2/health/<provider>", methods=["GET"])
@@ -735,7 +750,7 @@ class Backend_Api(Api):
             except NotImplementedError as e:
                 return jsonify({"error": {"message": "Health check not supported"}}), 501
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return jsonify({"error": {"message": "Failed to retrieve health"}}), 500
 
         @app.route("/backend-api/v2/log", methods=["GET", "POST"])
@@ -788,7 +803,7 @@ class Backend_Api(Api):
                     "timestamp": datetime.datetime.now().isoformat()
                 })
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return jsonify({"status": "error", "message": str(e)}), 500
 
         self.routes = {
@@ -858,7 +873,7 @@ class Backend_Api(Api):
                             if not cache_id:
                                 return buffer.get_list()[0]
                         return "\n".join(
-                            asyncio.run(
+                            run_async(
                                 copy_media(
                                     buffer.get_list(),
                                     buffer.get("cookies"),
@@ -947,9 +962,12 @@ class Backend_Api(Api):
             except MissingAuthError as e:
                 return jsonify({"error": {"message": "Authentication required"}}), 401
             except RateLimitError as e:
-                return jsonify({"error": {"message": "Rate limit exceeded"}}), 429
+                debug.error(e)
+                retry_after = retry_after_header(e)
+                headers = {"Retry-After": retry_after} if retry_after else {}
+                return jsonify({"error": {"message": "Rate limit exceeded"}}), 429, headers
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return jsonify({"error": {"message": "An error occurred during request generation"}}), 500
 
         @app.route("/backend-api/v2/files/<bucket_id>/stream", methods=["GET"])
@@ -972,7 +990,7 @@ class Backend_Api(Api):
                     shutil.rmtree(bucket_dir)
                     return jsonify({"message": "Bucket deleted successfully"}), 200
                 except OSError as e:
-                    logger.exception(e)
+                    _log_exception(e)
                     return (
                         jsonify(
                             {"error": {"message": "Error deleting bucket"}}
@@ -980,7 +998,7 @@ class Backend_Api(Api):
                         500,
                     )
                 except Exception as e:
-                    logger.exception(e)
+                    _log_exception(e)
                     return jsonify({"error": {"message": "Failed to delete bucket"}}), 500
 
             delete_files = request.args.get("delete_files", True)
@@ -1027,7 +1045,7 @@ class Backend_Api(Api):
                             recognition_language=language,
                         ).text_content
                     except Exception as e:
-                        logger.exception(e)
+                        _log_exception(e)
                 is_media = is_allowed_extension(filename)
                 is_supported = result or supports_filename(filename)
                 if not is_media and not is_supported:
@@ -1059,7 +1077,7 @@ class Backend_Api(Api):
                         except UnidentifiedImageError:
                             pass
                         except Exception as e:
-                            logger.exception(e)
+                            _log_exception(e)
                     if result:
                         media.append({"name": filename, "text": result, **image_size})
                     else:
@@ -1147,39 +1165,6 @@ class Backend_Api(Api):
             return redirect(
                 f"/media/{match_files[int(request.args.get('skip') or 0)]}", 302
             )
-
-        @app.route("/backend-api/v2/upload_cookies", methods=["POST"])
-        def upload_cookies():
-            # Security: restrict uploads to loopback clients while no API key
-            # is configured, matching the /v1/upload_cookies guard.
-            peer = request.remote or ""
-            if peer not in ("127.0.0.1", "::1") and not peer.startswith("127."):
-                if not AppConfig.g4f_api_key:
-                    return "Forbidden: cookie uploads require an API key", 403
-            file = None
-            if "file" in request.files:
-                file = request.files["file"]
-                if not file.filename:
-                    return "No selected file", 400
-            if (
-                file
-                and (file.filename.endswith(".json") or file.filename.endswith(".har"))
-            ):
-                filename = secure_filename(os.path.basename(file.filename))
-                if not filename:
-                    return "Not supported file", 400
-                cookies_dir = os.path.realpath(get_cookies_dir())
-                target_path = os.path.realpath(os.path.join(cookies_dir, filename))
-                if not target_path.startswith(cookies_dir + os.sep):
-                    return "Forbidden file path", 403
-                file.save(target_path)
-                if hasattr(os, "chmod") and os.name != "nt":
-                    try:
-                        os.chmod(target_path, 0o600)
-                    except OSError:
-                        pass
-                return "File saved", 200
-            return "Not supported file", 400
 
         @self.app.route("/backend-api/v2/chat/<share_id>", methods=["GET"])
         def get_chat(share_id: str) -> str:
@@ -1311,7 +1296,7 @@ class Backend_Api(Api):
             )
         response_data = provider_handler.synthesize({**request.args})
         if asyncio.iscoroutinefunction(provider_handler.synthesize):
-            response_data = asyncio.run(response_data)
+            response_data = run_async(response_data)
         else:
             if hasattr(response_data, "__aiter__"):
                 response_data = to_sync_generator(response_data)

@@ -22,7 +22,7 @@ import json
 import asyncio
 import hashlib
 from email.utils import formatdate
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from dataclasses import dataclass
 from urllib.parse import unquote_plus
 
@@ -155,6 +155,26 @@ class MCPResponse:
     error: Optional[Dict[str, Any]] = None
 
 
+#: Tools that duplicated another one. They are no longer listed (two tools for
+#: one job only make the model choose), but calls by the old name still work.
+#: name -> (canonical tool, argument renames, default arguments)
+TOOL_ALIASES: Dict[str, Tuple[str, Dict[str, str], Dict[str, Any]]] = {
+    # create_file(filePath, content) == file_write(path, content)
+    "create_file": ("file_write", {"filePath": "path"}, {}),
+    # github_repo(repo, query) == github_text_search(scope=repo, query), top 10
+    "github_repo": ("github_text_search", {"repo": "scope"}, {"maxResults": 10}),
+}
+
+
+def resolve_tool_alias(name: str, arguments: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """Map a call to a retired duplicate tool onto its canonical tool."""
+    target, renames, defaults = TOOL_ALIASES[name]
+    mapped = dict(defaults)
+    for key, value in (arguments or {}).items():
+        mapped[renames.get(key, key)] = value
+    return target, mapped
+
+
 class MCPServer:
     """Model Context Protocol server for gpt4free
 
@@ -188,7 +208,6 @@ class MCPServer:
             "file_read": FileReadTool(),
             "file_list": FileListTool(safe_mode=safe_mode),
             "file_delete": FileDeleteTool(),
-            "create_file": CreateFileTool(),
             "file_write": FileWriteTool(),
             "replace_string_in_file": ReplaceStringInFileTool(),
             "fetch_webpage": FetchWebpageTool(),
@@ -200,7 +219,6 @@ class MCPServer:
             "browsing_execute": BrowsingExecuteTool(),
             "file_search_glob": FileSearchGlobTool(),
             "grep_search": GrepSearchTool(),
-            "github_repo": GithubRepoTool(False, self.github_token),
             "github_text_search": GithubTextSearchTool(False, self.github_token),
             "browser_navigate": BrowserNavigateTool(),
             "browser_evaluate": BrowserEvaluateTool(),
@@ -299,6 +317,9 @@ class MCPServer:
                     tool_arguments.setdefault("user_id", request.user_id)
                 if request.workspace_secret:
                     tool_arguments.setdefault("workspace_secret", request.workspace_secret)
+
+                if tool_name not in self.tools and tool_name in TOOL_ALIASES:
+                    tool_name, tool_arguments = resolve_tool_alias(tool_name, tool_arguments)
 
                 if tool_name not in self.tools:
                     message = f"Tool not found: {tool_name}"
@@ -437,20 +458,25 @@ class MCPServer:
         read_cookie_files()
 
         async def handle_mcp_request(request: web.Request) -> web.Response:
-            nonlocal origin
             """Handle MCP JSON-RPC request over HTTP POST"""
             try:
                 # Parse JSON-RPC request from POST body
                 request_data = await request.json()
-                if origin is None:
-                    origin = request.headers.get("origin")
+                # An explicit origin wins; otherwise this server's own origin
+                # for the host the client used (not the caller's Origin header).
+                scheme = request.scheme
+                if (request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+                        or '"https"' in request.headers.get("cf-visitor", "")):
+                    scheme = "https"  # TLS terminated by a proxy / cf tunnel
+                host = request.headers.get("x-forwarded-host", "").split(",")[0].strip() or request.host
+                request_origin = origin or f"{scheme}://{host}"
 
                 mcp_request = MCPRequest(
                     jsonrpc=request_data.get("jsonrpc", "2.0"),
                     id=request_data.get("id"),
                     method=request_data.get("method"),
                     params=request_data.get("params"),
-                    origin=origin,
+                    origin=request_origin,
                     user_id=request.headers.get("x-user-id"),
                     workspace_secret=request.headers.get("x-workspace-secret"),
                 )
@@ -936,7 +962,11 @@ class MCPServer:
                 headers={
                     "access-control-allow-origin": "*",
                     "access-control-allow-methods": "POST, OPTIONS",
-                    "access-control-allow-headers": "Content-Type",
+                    "access-control-allow-headers": (
+                        "Content-Type, Authorization, Mcp-Protocol-Version, "
+                        "Mcp-Session-Id, Last-Event-ID"
+                    ),
+                    "access-control-expose-headers": "Mcp-Session-Id",
                 }
             ),
         )

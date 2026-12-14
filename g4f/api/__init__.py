@@ -91,6 +91,8 @@ from g4f.client.helper import filter_none
 from g4f.config import DEFAULT_PORT, DEFAULT_TIMEOUT
 from g4f.image import EXTENSIONS_MAP, is_data_an_media, process_image, is_safe_url
 from g4f.image.copy_images import get_media_dir, copy_media, get_source_url, secure_filename
+from g4f.providers.retry_after import retry_after_header
+from g4f.providers.upstream_headers import upstream_headers
 from g4f.errors import (
     ProviderNotFoundError,
     ModelNotFoundError,
@@ -142,6 +144,19 @@ except ImportError:
     has_crypto = False
 
 logger = logging.getLogger(__name__)
+
+
+def _log_exception(exception: Exception) -> None:
+    """Log an exception, keeping rate limits out of the logging output.
+
+    RateLimitError is an expected provider outcome (HTTP 429), not a
+    server fault, so it goes to debug.error instead of logger.exception
+    with its traceback.
+    """
+    if isinstance(exception, RateLimitError):
+        debug.error(exception)
+    else:
+        logger.exception(exception)
 
 V1_LANDING_PAGE = """<!doctype html>
 <html lang="en">
@@ -241,9 +256,48 @@ def _record_outgoing_request(entry: dict) -> None:
     _request_log.append(log_entry)
 
 
-def _try_parse_body(body_bytes: bytes, content_type: str):
+def _decode_content_encoding(body_bytes: bytes, content_encoding: str) -> bytes:
+    """Undo Content-Encoding (gzip, deflate, br, zstd; also chained) so the
+    log shows the body as text. Unknown or failing encodings keep the bytes."""
+    if not body_bytes or not content_encoding:
+        return body_bytes
+    data = body_bytes
+    # Encodings are listed in the order they were applied: undo in reverse.
+    for coding in reversed([c.strip().lower() for c in content_encoding.split(",") if c.strip()]):
+        try:
+            if coding in ("gzip", "x-gzip"):
+                import gzip
+                data = gzip.decompress(data)
+            elif coding == "deflate":
+                import zlib
+                try:
+                    data = zlib.decompress(data)
+                except zlib.error:
+                    data = zlib.decompress(data, -zlib.MAX_WBITS)  # raw deflate
+            elif coding == "br":
+                try:
+                    import brotli
+                except ImportError:
+                    import brotlicffi as brotli
+                data = brotli.decompress(data)
+            elif coding == "zstd":
+                try:
+                    from compression import zstd  # Python 3.14+
+                    data = zstd.decompress(data)
+                except ImportError:
+                    import zstandard
+                    data = zstandard.ZstdDecompressor().decompressobj().decompress(data)
+            elif coding != "identity":
+                return body_bytes
+        except Exception:
+            return body_bytes
+    return data
+
+
+def _try_parse_body(body_bytes: bytes, content_type: str, content_encoding: str = ""):
     if not body_bytes:
         return None
+    body_bytes = _decode_content_encoding(body_bytes, content_encoding)
     if len(body_bytes) > _MAX_BODY_LOG_SIZE:
         return f"<{len(body_bytes)} bytes – truncated>"
     if "application/json" in content_type:
@@ -612,6 +666,20 @@ async def lifespan(app: FastAPI):
 
 _LOG_SKIP_PREFIXES = ("/api/logs/", "/images/", "/media/", "/thumbnail/", "/dist/", "/.well-known/")
 _LOG_SKIP_EXACT = {"/api/logs", "/logs", "/favicon.ico"}
+# POST requests that stay in the in-memory request log but are never written
+# to HAR files: MCP tool calls and the GUI's usage reports are frequent,
+# carry workspace/tool payloads, and are not useful for debugging providers.
+_FILE_LOG_SKIP_POST_EXACT = {"/mcp", "/backend-api/v2/usage"}
+_FILE_LOG_SKIP_POST_PREFIXES = ("/mcp/", "/backend-api/v2/usage/", "/backend-api/v2/webmcp/")
+
+
+def _skip_file_log(request: Request) -> bool:
+    if request.method != "POST":
+        return False
+    path = request.url.path.rstrip("/") or "/"
+    return path in _FILE_LOG_SKIP_POST_EXACT or any(
+        (path + "/").startswith(prefix) for prefix in _FILE_LOG_SKIP_POST_PREFIXES
+    )
 
 from ..proxy.constants import (
     _PROXY_DROP_REQUEST_HEADERS,
@@ -689,12 +757,20 @@ def create_app():
         "x-requested-with",
         "x-workspace-secret",
         "x-raw-blob",
+        # MCP Streamable HTTP transport (POST /mcp from browser clients).
+        "Mcp-Protocol-Version",
+        "Mcp-Session-Id",
+        "Last-Event-ID",
     ]
     _cors_expose_headers = [
         "Content-Length",
         "Content-Type",
         "Content-Disposition",
         "X-Request-ID",
+        # MCP clients read the session id the server assigns.
+        "Mcp-Session-Id",
+        # Browser clients read it to back off after a 429.
+        "Retry-After",
     ]
 
     @app.middleware("http")
@@ -715,14 +791,15 @@ def create_app():
         audit_body = os.environ.get("G4F_ENABLE_AUDIT_LOG", "").lower() in ("1", "true", "yes")
         # In debug mode, request/response pairs are saved as HAR files
         # (see _save_request_har) so they can be inspected later.
-        har_log_enabled = g4f.debug.logging
+        har_log_enabled = g4f.debug.logging and not _skip_file_log(request)
         har_min_status = _har_log_min_status()
         capture_body = audit_body or har_log_enabled
         req_body = None
         if capture_body:
             req_body_bytes = await request.body()
             req_body = _try_parse_body(
-                req_body_bytes, request.headers.get("content-type", "")
+                req_body_bytes, request.headers.get("content-type", ""),
+                request.headers.get("content-encoding", ""),
             )
 
         start = time.monotonic()
@@ -741,7 +818,10 @@ def create_app():
                 async for chunk in response.body_iterator:
                     chunks.append(chunk)
                 resp_body_bytes = b"".join(chunks)
-                resp_body = _try_parse_body(resp_body_bytes, resp_content_type)
+                resp_body = _try_parse_body(
+                    resp_body_bytes, resp_content_type,
+                    response.headers.get("content-encoding", ""),
+                )
                 # Reconstruct response so it can still be sent to the client
                 resp_headers = {
                     k: v
@@ -768,7 +848,9 @@ def create_app():
                         yield chunk
                     # After iteration completes, parse and store the full SSE body
                     raw = b"".join(sse_chunks)
-                    parsed = _try_parse_body(raw, "text/plain")
+                    parsed = _try_parse_body(
+                        raw, "text/plain", response.headers.get("content-encoding", "")
+                    )
                     log_entry["response_body"] = parsed
                     # Streaming errors arrive as 200 responses with error
                     # chunks inside the SSE body – save those HARs too.
@@ -924,8 +1006,11 @@ class ErrorResponse(Response):
         config: Union[ChatCompletionsConfig, ImageGenerationConfig] = None,
         status_code: int = HTTP_500_INTERNAL_SERVER_ERROR,
     ):
-        logger.exception(exception)
-        return cls(format_exception(exception, config), status_code)
+        _log_exception(exception)
+        # Pass the upstream's Retry-After on, so clients back off too.
+        retry_after = retry_after_header(exception)
+        headers = {"Retry-After": retry_after} if retry_after else None
+        return cls(format_exception(exception, config), status_code, headers=headers)
 
     @classmethod
     def from_message(
@@ -1153,7 +1238,11 @@ class Api:
                 return RedirectResponse("/v1", 302)
 
         @self.app.get("/v1")
+        @self.app.get("/v1/", include_in_schema=False)
         async def read_root_v1():
+            # Registered with and without the slash: with the GUI mounted,
+            # FastAPI's slash redirect never runs and /v1/ fell through to
+            # the GUI's 404 page.
             return HTMLResponse(V1_LANDING_PAGE)
 
         @self.app.get(
@@ -1280,7 +1369,7 @@ class Api:
                     "MissingAuthError: Authentication required", HTTP_401_UNAUTHORIZED
                 )
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_message(
                     "Failed to retrieve provider quota", HTTP_500_INTERNAL_SERVER_ERROR
                 )
@@ -1316,7 +1405,7 @@ class Api:
                     "Health check not supported", HTTP_501_NOT_IMPLEMENTED
                 )
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_message(
                     "Failed to retrieve provider health", HTTP_500_INTERNAL_SERVER_ERROR
                 )
@@ -1392,8 +1481,16 @@ class Api:
             config.model, config.provider = resolve_model(config.model, config.provider)
             if config.provider is None:
                 config.provider = AppConfig.provider
+            if isinstance(config.provider, type):
+                # AppConfig.provider may hold a provider class; the config
+                # field is a str, so store its name (the class itself is
+                # passed to create_provider below via the local variable).
+                provider = config.provider
+                config.provider = provider.__name__
+            else:
+                provider = config.provider
             try:
-                provider = AbstractClientFactory.create_provider(None, config.provider)
+                provider = AbstractClientFactory.create_provider(None, provider)
             except ProviderNotFoundError:
                 return ErrorResponse.from_message(f"Provider not found: {config.provider}", 404)
             try:
@@ -1495,9 +1592,7 @@ class Api:
                         if hasattr(result, "model_dump_json")
                         else result.json(),
                         media_type="application/json",
-                        headers=getattr(result, "_headers").get_dict()
-                        if hasattr(result, "_headers")
-                        else None,
+                        headers=upstream_headers(result) or None,
                     )
 
                 first_chunk = await response.__anext__()
@@ -1531,7 +1626,7 @@ class Api:
                         yield f"data: {format_exception(e, config)}\n\n"
                         return
                     except Exception as e:
-                        logger.exception(e)
+                        _log_exception(e)
                         trace.record_error(e)
                         yield f"data: {format_exception(e, config)}\n\n"
                         return
@@ -1544,27 +1639,17 @@ class Api:
                                 pass
                     yield "data: [DONE]\n\n"
 
-                headers = (
-                    getattr(first_chunk, "_headers").get_dict()
-                    if hasattr(first_chunk, "_headers")
-                    else {}
-                )
-                headers = {
-                    k.encode("latin-1", "ignore")
-                    .decode("latin-1"): v.encode("latin-1", "ignore")
-                    .decode("latin-1")
-                    for k, v in headers.items()
-                }
+                headers = upstream_headers(first_chunk)
                 return StreamingResponse(
                     streaming(), media_type="text/event-stream", headers=headers
                 )
             except (ModelNotFoundError, ProviderNotFoundError) as e:
-                logger.exception(e)
+                _log_exception(e)
                 trace.record_error(e)
                 trace.finish()
                 return ErrorResponse.from_exception(e, config, HTTP_404_NOT_FOUND)
             except (MissingAuthError, NoValidHarFileError) as e:
-                logger.exception(e)
+                _log_exception(e)
                 trace.record_error(e)
                 trace.finish()
                 return ErrorResponse.from_exception(e, config, HTTP_401_UNAUTHORIZED)
@@ -1575,7 +1660,7 @@ class Api:
                     e, config, HTTP_429_TOO_MANY_REQUESTS
                 )
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 trace.record_error(e)
                 trace.finish()
                 return ErrorResponse.from_exception(
@@ -1637,13 +1722,13 @@ class Api:
                         image.url = f"{request.base_url}{image.url.lstrip('/')}"
                 return response
             except (ModelNotFoundError, ProviderNotFoundError) as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(e, config, HTTP_404_NOT_FOUND)
             except MissingAuthError as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(e, config, HTTP_401_UNAUTHORIZED)
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(
                     e, config, HTTP_500_INTERNAL_SERVER_ERROR
                 )
@@ -1678,7 +1763,7 @@ class Api:
                     finally:
                         await session.close()
                 except Exception as e:
-                    logger.exception(e)
+                    _log_exception(e)
                     return ErrorResponse.from_exception(
                         e, None, HTTP_500_INTERNAL_SERVER_ERROR
                     )
@@ -1935,7 +2020,10 @@ class Api:
                     "geolocation=(), camera=(), microphone=(), "
                     "payment=(), usb=(), fullscreen=()"
                 ),
-                "Cache-Control": "no-store",
+                # Storable (back/forward cache, offline reloads) but checked
+                # with the server before each use, so edited workspace files
+                # still show at once.
+                "Cache-Control": "no-cache",
             }
 
             return FileResponse(
@@ -2271,13 +2359,13 @@ class Api:
                     "provider": response.provider,
                 }
             except (ModelNotFoundError, ProviderNotFoundError) as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(e, None, HTTP_404_NOT_FOUND)
             except MissingAuthError as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(e, None, HTTP_401_UNAUTHORIZED)
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(
                     e, None, HTTP_500_INTERNAL_SERVER_ERROR
                 )
@@ -2337,12 +2425,12 @@ class Api:
                     text = await text
                 return Response(text, media_type="text/plain")
             except ImportError as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(
                     e, None, HTTP_500_INTERNAL_SERVER_ERROR
                 )
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(
                     e, None, HTTP_500_INTERNAL_SERVER_ERROR
                 )
@@ -2394,12 +2482,12 @@ class Api:
                     {"text": text, "title": result.title, "url": url},
                 )
             except ImportError as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(
                     e, None, HTTP_500_INTERNAL_SERVER_ERROR
                 )
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(
                     e, None, HTTP_500_INTERNAL_SERVER_ERROR
                 )
@@ -2467,19 +2555,19 @@ class Api:
                         try:
                             os.remove(response)
                         except Exception as e:
-                            logger.exception(e)
+                            _log_exception(e)
 
                     return FileResponse(
                         response, background=BackgroundTask(delete_file)
                     )
             except (ModelNotFoundError, ProviderNotFoundError) as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(e, None, HTTP_404_NOT_FOUND)
             except MissingAuthError as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(e, None, HTTP_401_UNAUTHORIZED)
             except Exception as e:
-                logger.exception(e)
+                _log_exception(e)
                 return ErrorResponse.from_exception(
                     e, None, HTTP_500_INTERNAL_SERVER_ERROR
                 )
@@ -2502,29 +2590,35 @@ class Api:
             # remote credential pollution of the shared cookie store.
             if not AppConfig.g4f_api_key:
                 client_host = request.client.host if request.client else ""
-                if client_host not in ("127.0.0.1", "::1"):
+                if client_host != "::1" and not client_host.startswith("127."):
                     return ErrorResponse.from_exception(
                         HTTPException(
                             status_code=HTTP_403_FORBIDDEN,
                             detail="Cookie uploads require an API key when accessed remotely",
                         ),
                         None,
+                        HTTP_403_FORBIDDEN,
                     )
             response_data = []
             if not AppConfig.ignore_cookie_files:
+                cookies_dir = os.path.realpath(get_cookies_dir())
+                os.makedirs(cookies_dir, exist_ok=True)
                 for file in files:
                     try:
-                        if (
-                            file
-                            and file.filename.endswith(".json")
-                            or file.filename.endswith(".har")
-                        ):
-                            filename = os.path.basename(file.filename)
-                            with open(
-                                os.path.join(get_cookies_dir(), filename), "wb"
-                            ) as f:
-                                shutil.copyfileobj(file.file, f)
-                            response_data.append({"filename": filename})
+                        filename = secure_filename(os.path.basename(file.filename or ""))
+                        if not filename.endswith((".json", ".har")):
+                            continue
+                        target_path = os.path.realpath(os.path.join(cookies_dir, filename))
+                        if not target_path.startswith(cookies_dir + os.sep):
+                            continue
+                        with open(target_path, "wb") as f:
+                            shutil.copyfileobj(file.file, f)
+                        if os.name != "nt":
+                            try:
+                                os.chmod(target_path, 0o600)
+                            except OSError:
+                                pass
+                        response_data.append({"filename": filename})
                     finally:
                         file.file.close()
                 read_cookie_files()
@@ -2641,7 +2735,7 @@ class Api:
                         process_image(image, save=thumbnail_path)
                         debug.log(f"Thumbnail created: {thumbnail_path}")
                 except Exception as e:
-                    logger.exception(e)
+                    _log_exception(e)
             if thumbnail and has_pillow and thumbnail_path and os.path.isfile(thumbnail_path):
                 result = thumbnail_path
             else:
@@ -2767,7 +2861,9 @@ class Api:
                 id=data.get("id"),
                 method=data.get("method"),
                 params=data.get("params"),
-                origin=request.headers.get("origin"),
+                # This server's own origin, not the caller's Origin header:
+                # tools build absolute /media/ URLs from it.
+                origin=_server_origin(request),
                 user_id=request.headers.get("x-user-id"),
                 workspace_secret=request.headers.get("x-workspace-secret"),
             )
@@ -2916,6 +3012,21 @@ def format_exception(
     )
 
 
+def _server_origin(request: Request) -> str:
+    """This server's public origin for a request: the Host it was reached
+    by, https when served with --ssl-certfile or when a TLS-terminating
+    proxy says so (X-Forwarded-Proto, Cloudflare tunnels' CF-Visitor)."""
+    secure = bool(os.environ.get("G4F_API_SSL"))
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if proto == "https" or '"https"' in request.headers.get("cf-visitor", ""):
+        secure = True
+    host = (
+        request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+        or request.url.netloc
+    )
+    return f"{'https' if secure else 'http'}://{host}"
+
+
 def run_api(
     host: str = "0.0.0.0",
     port: int = None,
@@ -2943,6 +3054,11 @@ def run_api(
     # without extra configuration.
     os.environ["G4F_API_HOST"] = host
     os.environ["G4F_API_PORT"] = str(port)
+    # Served over TLS: the MCP route builds https:// origins from it.
+    if kwargs.get("ssl_certfile"):
+        os.environ["G4F_API_SSL"] = "1"
+    else:
+        os.environ.pop("G4F_API_SSL", None)
 
     if AppConfig.demo and debug:
         method = "create_app_with_demo_and_debug"

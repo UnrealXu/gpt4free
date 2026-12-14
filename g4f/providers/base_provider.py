@@ -18,7 +18,7 @@ except ImportError:
 
 from ..typing import AsyncResult, Messages
 from .types import BaseProvider
-from .asyncio import to_sync_generator, to_async_iterator
+from .asyncio import run_async, to_sync_generator, to_async_iterator
 from .response import BaseConversation, AuthResult
 from ..cookies import get_cookies_dir
 from ..requests import raise_for_status
@@ -170,7 +170,7 @@ def get_provider_method(provider: type) -> Optional[callable]:
     if hasattr(provider, "create_async"):
 
         def wrapper(*args, **kwargs):
-            yield asyncio.run(provider.create_async(*args, **kwargs))
+            yield run_async(provider.create_async(*args, **kwargs))
 
         return wrapper
     raise NotImplementedError(f"{provider.__name__} does not implement a create method")
@@ -500,7 +500,9 @@ def get_model_tags(
 
 class RaiseErrorMixin:
     @staticmethod
-    def raise_error(data: dict, status: int = None):
+    def raise_error(data: dict, status: int = None, headers=None):
+        """Raise the error in an API error body. *headers* (the response's)
+        supply Retry-After, stored on the error as ``retry_after``."""
         message = None
         if "error_message" in data:
             message = data["error_message"]
@@ -525,17 +527,22 @@ class RaiseErrorMixin:
             else:
                 message = str(data["error"])
         if message is not None:
-            if status is not None:
-                if status == 401:
-                    raise MissingAuthError(f"Error {status}: {message}")
-                elif status == 402:
-                    raise PaymentRequiredError(f"Error {status}: {message}")
-                elif status == 400:
-                    raise BadRequestError(f"Error {status}: {message}")
-                elif status == 429:
-                    raise RateLimitError(f"Error {status}: {message}")
-                raise ResponseError(f"Error {status}: {message}")
-            raise ResponseError(f"Error: {message}")
+            if status is None:
+                raise ResponseError(f"Error: {message}")
+            if status == 401:
+                error = MissingAuthError(f"Error {status}: {message}")
+            elif status == 402:
+                error = PaymentRequiredError(f"Error {status}: {message}")
+            elif status == 400:
+                error = BadRequestError(f"Error {status}: {message}")
+            elif status == 429:
+                error = RateLimitError(f"Error {status}: {message}", status_code=status)
+            else:
+                error = ResponseError(f"Error {status}: {message}")
+            from .retry_after import parse_retry_after
+            error.retry_after = parse_retry_after(headers)
+            error.status_code = status
+            raise error
 
 
 class AuthFileMixin:
