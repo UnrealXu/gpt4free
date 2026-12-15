@@ -19,6 +19,7 @@ except ImportError:
     has_aiofile = False
 
 from ..typing import Messages
+from ..client.helper import safe_aclose
 from ..providers.helper import filter_none
 from ..providers.asyncio import run_async, to_sync_generator
 from ..providers.response import (
@@ -39,7 +40,7 @@ from ..providers.base_provider import (
     get_provider_method,
     wait_for,
 )
-from ..cookies import get_cookies_dir
+from ..cookies import get_cache_path
 from ..config import AppConfig
 from .web_search import do_search, get_search_message
 from .auth import AuthManager
@@ -547,7 +548,7 @@ async def async_iter_run_tools(
                 + f"/{prompt_tokens} tokens ({round(cached_tokens / prompt_tokens * 100)}%)",
             )
         usage = usage_dict
-        usage_dir = Path(get_cookies_dir()) / ".usage"
+        usage_dir = Path(get_cache_path(".usage"))
         usage_file = usage_dir / f"{datetime.date.today()}.jsonl"
         usage_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -564,6 +565,10 @@ async def async_iter_run_tools(
         if record is not None:
             record.finish(error)
         raise
+    finally:
+        # Closing this wrapper does not close an "async for" iterator.
+        # Stop sequences and token limits can end the stream mid-response.
+        await safe_aclose(response)
 
     # Yield sources if available
     if sources is not None:
@@ -778,7 +783,7 @@ def iter_run_tools(
                 f"Token savings: {saved_tokens}/{prompt_tokens} tokens ({saved_percent}%)"
             )
         usage = usage_dict
-        usage_dir = Path(get_cookies_dir()) / ".usage"
+        usage_dir = Path(get_cache_path(".usage"))
         usage_file = usage_dir / f"{datetime.date.today()}.jsonl"
         usage_dir.mkdir(parents=True, exist_ok=True)
         with usage_file.open("a") as f:
