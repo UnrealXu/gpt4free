@@ -11,14 +11,20 @@ import shutil
 import threading
 import time
 import uuid
-try:
-    from curl_cffi import requests as sync_requests
-    from curl_cffi.requests import AsyncSession
+from typing import Any, Optional, AsyncIterator
 
+# Optional dependency: Any so the None fallback type-checks; _Client
+# refuses to run without curl_cffi.
+sync_requests: Any = None
+AsyncSession: Any = None
+try:
+    from curl_cffi import requests as _sync_requests
+    from curl_cffi.requests import AsyncSession as _AsyncSession
+
+    sync_requests = _sync_requests
+    AsyncSession = _AsyncSession
     has_curl_cffi = True
 except ImportError:
-    sync_requests = None
-    AsyncSession = None
     has_curl_cffi = False
 
 from ...providers.retry_after import parse_retry_after
@@ -68,7 +74,7 @@ _solver_lock = threading.Lock()
 _solver_ready = False
 
 
-async def _solve_with_node(node: str, raw_js: str, profile: dict) -> dict:
+async def _solve_with_node(node: str, raw_js: str, profile: dict[str, Any]) -> dict[str, Any]:
     script = _JS_ENV + """
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const output = process.stdout;
@@ -108,12 +114,13 @@ solveChallenge(input.challenge, input.user_agent, input.profile).then(
             + stderr.decode("utf-8", "replace").strip()
         )
     try:
-        return json.loads(stdout)
+        result: dict[str, Any] = json.loads(stdout)
+        return result
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RuntimeError("DuckDuckGo: invalid response from Node.js challenge") from exc
 
 
-async def _solve(challenge_b64: str, profile: dict) -> tuple:
+async def _solve(challenge_b64: str, profile: dict[str, Any]) -> tuple[Any, ...]:
     started = time.time()
     raw_js = base64.b64decode(challenge_b64).decode("utf-8", "replace")
     try:
@@ -145,7 +152,7 @@ async def _solve(challenge_b64: str, profile: dict) -> tuple:
     return payload, max(15, min(120, duration_ms))
 
 
-def _fresh_public_key() -> dict:
+def _fresh_public_key() -> dict[str, Any]:
     try:
         from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -169,7 +176,7 @@ def _fresh_public_key() -> dict:
         return PUBLIC_KEY
 
 
-def _order_headers(headers: dict) -> dict:
+def _order_headers(headers: dict[str, Any]) -> dict[str, Any]:
     ordered = {k: headers[k] for k in _HEADER_ORDER if k in headers}
     for k, v in headers.items():
         if k not in ordered:
@@ -177,9 +184,9 @@ def _order_headers(headers: dict) -> dict:
     return ordered
 
 
-def _convert_messages(messages: Messages) -> list:
-    systems = []
-    converted = []
+def _convert_messages(messages: Messages) -> list[Any]:
+    systems: list[str] = []
+    converted: list[dict[str, Any]] = []
     for message in messages:
         role = str(message.get("role", "user"))
         content = message.get("content", "")
@@ -219,7 +226,7 @@ def _convert_messages(messages: Messages) -> list:
 _IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 
 
-def _sniff_mime(data: bytes, name: str = None) -> str:
+def _sniff_mime(data: bytes, name: Optional[str] = None) -> str:
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
     if data[:3] == b"\xff\xd8\xff":
@@ -237,7 +244,7 @@ def _sniff_mime(data: bytes, name: str = None) -> str:
     return ""
 
 
-def _image_block(data: bytes, name: str = None) -> dict:
+def _image_block(data: bytes, name: Optional[str] = None) -> dict[str, Any]:
     mime = _sniff_mime(data, name)
     if mime not in _IMAGE_TYPES:
         raise RuntimeError(
@@ -279,7 +286,7 @@ def _image_block(data: bytes, name: str = None) -> dict:
     }
 
 
-def _media_blocks(items) -> list:
+def _media_blocks(items: list[Any]) -> list[Any]:
     blocks = []
     images = 0
     files = 0
@@ -327,7 +334,7 @@ class _CitationFilter:
 
     _marker = re.compile(r'<citation src="[\d,]+"></citation>')
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.pending = ""
 
     def feed(self, delta: str) -> str:
@@ -362,25 +369,25 @@ class _CitationFilter:
 
 
 class _Client:
-    def __init__(self, proxy: str = None):
+    def __init__(self, proxy: Optional[str] = None) -> None:
         if not has_curl_cffi:
             raise RuntimeError(
                 "DuckDuckGo provider requires 'curl_cffi' — install it with: pip install curl_cffi"
             )
         self.proxy = proxy
-        self.session = AsyncSession(impersonate=_IMPERSONATE)
+        self.session: Any = AsyncSession(impersonate=_IMPERSONATE)
         self.public_key = _fresh_public_key()
-        self.hash1 = None
+        self.hash1: Optional[str] = None
         self.vqd4 = None
         self.fe_version = ""
         self.bundle = _DEFAULT_BUNDLE
         self.csp = ""
         self.sandbox = ""
-        self.journey_ms = None
+        self.journey_ms: Optional[int] = None
         self.solve_ms = 30
-        self.citations = []
+        self.citations: list[Any] = []
 
-    def _headers(self, extra: dict = None) -> dict:
+    def _headers(self, extra: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         headers = {
             "User-Agent": USER_AGENT,
             "Accept-Language": "en-US,en;q=0.9",
@@ -509,8 +516,8 @@ class _Client:
         ).decode()
 
     async def chat(
-        self, model: str, messages: list, reasoning_effort: str = "none", alt: str = ""
-    ):
+        self, model: str, messages: list[Any], reasoning_effort: str = "none", alt: str = ""
+    ) -> AsyncIterator[Any]:
         self.journey_ms = None
         self.citations = []
         await self._warmup()
@@ -677,6 +684,10 @@ class DuckDuckGo(AsyncGeneratorProvider, ProviderModelMixin):
     supports_system_message = True
     supports_message_history = True
 
+    # Fallback list; live catalog probed 2026-12-16 returned exactly
+    # these ids.  Some are Plus/Pro-only: get_models() filters the live
+    # catalog by entityHasAccess so anonymous users only see models
+    # they can actually call.
     default_model = "gpt-6-luna"
     models = [
         "gpt-6.1-terra",
@@ -701,10 +712,10 @@ class DuckDuckGo(AsyncGeneratorProvider, ProviderModelMixin):
         "tinfoil/gemma4-31b",
     ]
 
-    _live_models: list = None
+    _live_models: Optional[list[Any]] = None
 
     @classmethod
-    def get_models(cls, proxy: str = None, **kwargs) -> list:
+    def get_models(cls, proxy: Optional[str] = None, **kwargs: Any) -> list[Any]:
         if cls._live_models:
             return cls._live_models
         if not has_curl_cffi:
@@ -722,9 +733,26 @@ class DuckDuckGo(AsyncGeneratorProvider, ProviderModelMixin):
                 timeout=15,
             )
             if response.status_code == 200:
-                models = [m["id"] for m in response.json().get("models", [])]
+                entries = [
+                    m
+                    for m in response.json().get("models", [])
+                    if isinstance(m, dict) and m.get("id")
+                ]
+                # Drop models the anonymous entity cannot access
+                # (Plus/Pro-only entries carry entityHasAccess=False);
+                # entries without the field are kept.
+                accessible = [
+                    m for m in entries if m.get("entityHasAccess") is not False
+                ]
+                models = [m["id"] for m in accessible]
                 if models:
                     cls._live_models = models
+                    if any("supportsImageUpload" in m for m in accessible):
+                        cls.vision_models = [
+                            m["id"]
+                            for m in accessible
+                            if m.get("supportsImageUpload")
+                        ]
                     return models
         except Exception:
             pass
@@ -735,10 +763,10 @@ class DuckDuckGo(AsyncGeneratorProvider, ProviderModelMixin):
         cls,
         model: str,
         messages: Messages,
-        media: MediaListType = None,
-        proxy: str = None,
-        reasoning_effort: str = None,
-        **kwargs,
+        media: Optional[MediaListType] = None,
+        proxy: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        **kwargs: Any,
     ) -> AsyncResult:
         model = cls.get_model(model)
         effort = "none"
@@ -747,7 +775,7 @@ class DuckDuckGo(AsyncGeneratorProvider, ProviderModelMixin):
         elif reasoning_effort == "none":
             effort = "none"
         converted = _convert_messages(messages)
-        items = list(merge_media(media, messages))
+        items = list(merge_media(media or [], messages))
         if items:
             blocks = _media_blocks(items)
             if (

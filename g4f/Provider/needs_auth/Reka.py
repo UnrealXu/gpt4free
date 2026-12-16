@@ -5,6 +5,7 @@ from ...typing import CreateResult, Messages, ImageType
 from ..base_provider import AbstractProvider
 from ...cookies import get_cookies
 from ...image import to_bytes
+from typing import Any, Optional
 
 
 class Reka(AbstractProvider):
@@ -14,7 +15,13 @@ class Reka(AbstractProvider):
     needs_auth = True
     supports_stream = True
     default_vision_model = "reka"
-    cookies = {}
+    cookies: dict[str, str] = {}
+    proxy: Optional[str] = None
+
+    @classmethod
+    def _proxies(cls) -> Optional[dict[str, str]]:
+        # requests expects a dict; passing the bare proxy string breaks it.
+        return {"http": cls.proxy, "https": cls.proxy} if cls.proxy else None
 
     @classmethod
     def create_completion(
@@ -22,10 +29,10 @@ class Reka(AbstractProvider):
         model: str,
         messages: Messages,
         stream: bool = True,
-        proxy: str = None,
-        api_key: str = None,
-        image: ImageType = None,
-        **kwargs,
+        proxy: Optional[str] = None,
+        api_key: Optional[str] = None,
+        image: Optional[ImageType] = None,
+        **kwargs: Any,
     ) -> CreateResult:
         cls.proxy = proxy
 
@@ -37,7 +44,7 @@ class Reka(AbstractProvider):
                 raise ValueError(
                     f"No appSession found in cookies for {cls.domain}, log in or provide bearer_auth"
                 )
-            api_key = cls.get_access_token(cls)
+            api_key = cls.get_access_token()
 
         conversation = []
         for message in messages:
@@ -49,7 +56,7 @@ class Reka(AbstractProvider):
             )
 
         if image:
-            image_url = cls.upload_image(cls, api_key, image)
+            image_url = cls.upload_image(api_key, image)
             conversation[-1]["image_url"] = image_url
             conversation[-1]["media_type"] = "image"
 
@@ -69,7 +76,7 @@ class Reka(AbstractProvider):
             "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         }
 
-        json_data = {
+        json_data: dict[str, Any] = {
             "conversation_history": conversation,
             "stream": True,
             "use_search_engine": False,
@@ -85,7 +92,7 @@ class Reka(AbstractProvider):
             cookies=cls.cookies,
             headers=headers,
             json=json_data,
-            proxies=cls.proxy,
+            proxies=cls._proxies(),
             stream=True,
         )
 
@@ -97,7 +104,8 @@ class Reka(AbstractProvider):
 
                 tokens = token_data
 
-    def upload_image(cls, access_token, image: ImageType) -> str:
+    @classmethod
+    def upload_image(cls, access_token: str, image: ImageType) -> str:
         boundary_token = os.urandom(8).hex()
 
         headers = {
@@ -128,13 +136,14 @@ class Reka(AbstractProvider):
             f"{cls.url}/api/upload-image",
             cookies=cls.cookies,
             headers=headers,
-            proxies=cls.proxy,
+            proxies=cls._proxies(),
             data=data.encode("latin-1"),
         )
 
-        return response.json()["media_url"]
+        return str(response.json()["media_url"])
 
-    def get_access_token(cls):
+    @classmethod
+    def get_access_token(cls) -> str:
         headers = {
             "accept": "*/*",
             "accept-language": "en,fr-FR;q=0.9,fr;q=0.8,es-ES;q=0.7,es;q=0.6,en-US;q=0.5,am;q=0.4,de;q=0.3",
@@ -154,10 +163,10 @@ class Reka(AbstractProvider):
                 f"{cls.url}/bff/auth/access_token",
                 cookies=cls.cookies,
                 headers=headers,
-                proxies=cls.proxy,
+                proxies=cls._proxies(),
             )
 
-            return response.json()["accessToken"]
+            return str(response.json()["accessToken"])
 
         except Exception as e:
             raise ValueError(

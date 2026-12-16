@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -639,6 +640,82 @@ class TestSafeCodeExecution(unittest.TestCase):
         self.assertTrue(r.success, r.error)
         self.assertEqual(r.result, 42)
 
+    def _run_with_module(self, files: dict, code: str):
+        """Write *files* into a temp workspace and run *code* there."""
+        from g4f.mcp import pa_provider
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        workspace = Path(tmp.name) / "ws"
+        for rel, content in files.items():
+            target = workspace / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        pa_provider._WORKSPACE_MODULE_CACHE.clear()
+        self.addCleanup(pa_provider._WORKSPACE_MODULE_CACHE.clear)
+        with mock.patch.object(pa_provider, "get_workspace_dir", return_value=workspace):
+            return execute_safe_code(code)
+
+    def test_workspace_module_opens_relative_path_beside_itself(self):
+        """A module in a subfolder reads data shipped next to it.
+
+        Regression: the path resolved against the workspace root, so
+        pa-providers/freegpt_wasm_signer.py failed with
+        "WASM file not found: wasm_signer_bg.wasm".
+        """
+        r = self._run_with_module(
+            {
+                "pa-providers/unittest_sib_reader.py":
+                    "def read():\n    with open('data.txt') as f:\n        return f.read()\n",
+                "pa-providers/data.txt": "beside",
+            },
+            "import unittest_sib_reader\nresult = unittest_sib_reader.read()",
+        )
+        self.assertTrue(r.success, r.error)
+        self.assertEqual(r.result, "beside")
+
+    def test_workspace_module_relative_path_keeps_subfolders(self):
+        r = self._run_with_module(
+            {
+                "mods/unittest_sub_reader.py":
+                    "def read():\n    with open('assets/data.txt') as f:\n        return f.read()\n",
+                "mods/assets/data.txt": "nested",
+                "mods/data.txt": "wrong",
+            },
+            "import unittest_sub_reader\nresult = unittest_sub_reader.read()",
+        )
+        self.assertTrue(r.success, r.error)
+        self.assertEqual(r.result, "nested")
+
+    def test_workspace_module_read_falls_back_to_workspace_root(self):
+        """Modules that relied on root-relative reads keep working."""
+        r = self._run_with_module(
+            {
+                "mods/unittest_root_reader.py":
+                    "def read():\n    with open('root.txt') as f:\n        return f.read()\n",
+                "root.txt": "root",
+            },
+            "import unittest_root_reader\nresult = unittest_root_reader.read()",
+        )
+        self.assertTrue(r.success, r.error)
+        self.assertEqual(r.result, "root")
+
+    def test_open_denies_sibling_dir_sharing_workspace_prefix(self):
+        """'<tmp>/ws2' must not count as inside '<tmp>/ws'."""
+        from g4f.mcp import pa_provider
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "ws"
+            workspace.mkdir()
+            (Path(tmp) / "ws2").mkdir()
+            (Path(tmp) / "ws2" / "secret.txt").write_text("secret")
+            with mock.patch.object(pa_provider, "get_workspace_dir", return_value=workspace):
+                r = execute_safe_code(
+                    "with open('../ws2/secret.txt') as f:\n    result = f.read()"
+                )
+        self.assertFalse(r.success)
+        self.assertIn("outside workspace", r.error)
+
     def test_allowed_math(self):
         r = execute_safe_code("import math\nresult = math.pi")
         self.assertTrue(r.success)
@@ -854,9 +931,19 @@ class TestPaProviderRegistry(unittest.TestCase):
     """Tests for PaProviderRegistry — stable IDs without exposing filenames."""
 
     def setUp(self):
-        """Create a temporary .pa.py file in the workspace for testing."""
+        """Create a temporary .pa.py file in a temporary workspace."""
+        import tempfile
+        from unittest.mock import patch as _patch
         from g4f.mcp.pa_provider import get_workspace_dir, get_pa_registry, _pa_registry
 
+        # A private workspace: scanning the real ~/.g4f/workspace is slow
+        # (it may hold checkouts and large logs) and writing test providers
+        # there races with other test runs.
+        self._tmp = tempfile.TemporaryDirectory()
+        env = _patch.dict(os.environ, {"G4F_DIR": self._tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self._tmp.cleanup)
         self.workspace = get_workspace_dir()
         # Force a fresh registry for each test
         import g4f.mcp.pa_provider as _mod
@@ -1281,10 +1368,14 @@ class TestShellExecuteTool(unittest.IsolatedAsyncioTestCase):
     @unittest.skipIf(os.name == "nt", "POSIX shell required")
     async def test_timeout_kills_command(self):
         tool = ShellExecuteTool()
+        started = time.monotonic()
         result = await tool.execute({"command": "sleep 10", "timeout": 0.5})
         self.assertIn("error", result)
         self.assertIn("timed out", result["error"])
         self.assertTrue(result.get("timed_out"))
+        # The child (sleep) is killed with the shell, so the tool returns
+        # promptly instead of waiting for the command to finish.
+        self.assertLess(time.monotonic() - started, 5)
 
     async def test_invalid_timeout(self):
         tool = ShellExecuteTool()
@@ -1684,6 +1775,36 @@ class TestMCPApiRoute(unittest.TestCase):
         response = self._rpc({"jsonrpc": "2.0", "id": 4, "method": "no_such_method"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["error"]["code"], -32601)
+
+    def test_mcp_over_websocket(self):
+        with self.client.websocket_connect("/mcp") as ws:
+            ws.send_json({
+                "jsonrpc": "2.0", "id": "init", "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"},
+            })
+            init = ws.receive_json()
+            self.assertEqual(init["id"], "init")
+            self.assertIn("tools", init["result"]["capabilities"])
+
+            # Notifications are not answered.
+            ws.send_json({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            ws.send_json({"jsonrpc": "2.0", "id": 7, "method": "ping", "params": {}})
+            pong = ws.receive_json()
+            self.assertEqual(pong, {"jsonrpc": "2.0", "id": 7, "result": {}})
+
+            ws.send_json({"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {}})
+            tools = ws.receive_json()
+            names = [tool["name"] for tool in tools["result"]["tools"]]
+            self.assertIn("python_execute", names)
+
+            ws.send_text("{not json")
+            error = ws.receive_json()
+            self.assertIsNone(error["id"])
+            self.assertEqual(error["error"]["code"], -32700)
+
+            ws.send_json([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+            invalid = ws.receive_json()
+            self.assertEqual(invalid["error"]["code"], -32600)
 
     def test_shell_execute_follows_sandbox_state(self):
         """In this (likely sandboxed) test environment the shell tool must

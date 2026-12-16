@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from .Provider import ProviderType, IterListProvider
 from .Provider.free.AgentTools import AgentTools
@@ -14,7 +14,7 @@ class ModelRegistry:
     _aliases: Dict[str, str] = {}
 
     @classmethod
-    def register(cls, model: "Model", aliases: List[str] = None):
+    def register(cls, model: "Model", aliases: Optional[List[str]] = None) -> None:
         """Register a model and optional aliases"""
         if model.name:
             cls._models[model.name] = model
@@ -37,7 +37,12 @@ class ModelRegistry:
         return cls._models.copy()
 
     @classmethod
-    def clear(cls):
+    def all_aliases(cls) -> Dict[str, str]:
+        """Get all registered legacy-name aliases (alias -> model name)"""
+        return cls._aliases.copy()
+
+    @classmethod
+    def clear(cls) -> None:
         """Clear registry (for testing)"""
         cls._models.clear()
         cls._aliases.clear()
@@ -76,19 +81,20 @@ class Model:
     Attributes:
         name (str): Name of the model.
         base_provider (str): Default provider for the model.
-        best_provider (ProviderType): The preferred provider for the model, typically with retry logic.
+        best_provider (ProviderType | str | None): The preferred provider for the model,
+            typically with retry logic; a provider name is resolved lazily.
     """
 
     name: str
     base_provider: str
-    best_provider: ProviderType = None
+    best_provider: Union[ProviderType, str, None] = None
     long_name: Optional[str] = None
 
     def get_long_name(self) -> str:
         """Get the long name of the model, if available."""
         return self.long_name if self.long_name else self.name
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Auto-register model after initialization"""
         if self.name:
             ModelRegistry.register(self)
@@ -366,17 +372,21 @@ phi_3_5_mini = Model(name="phi-3.5-mini", base_provider="Microsoft", best_provid
 
 ### Google DeepMind ###
 
-gemini_2_5_flash = Model(
-    name="gemini-2.5-flash",
-    base_provider="Google",
-    best_provider=IterListProvider(["Gemini", "GeminiPro", "GeminiCLI"]),
-)
-
-gemini_2_5_pro = Model(
-    name="gemini-2.5-pro",
-    base_provider="Google",
-    best_provider=IterListProvider(["Gemini", "GeminiPro", "GeminiCLI"]),
-)
+# Since 2026-12-01 the Gemini API reroutes gemini-2.5-pro to
+# gemini-3.8-flash and gemini-2.5-flash to gemini-3.5-flash-lite, and
+# the live backup catalog (probed 2026-12-16) lists the replacements
+# with no gemini-2.5 model.  The registry entries are therefore
+# relabelled to the replacement names; the legacy names stay
+# registered as aliases below so they keep resolving.  This is a
+# Gemini API change only: the Gemini web provider keeps its own
+# alias targets (gemini-2.5-pro -> gemini-3.1-pro, gemini-2.5-flash
+# -> gemini-3.6-flash) and GeminiCLI keeps its gemini-2.5 fallback
+# models, so neither is relabelled here.  gemini-2.5-flash-lite is
+# not deprecated, has no verified replacement mapping and is left
+# untouched.  GeminiCLI is not a best_provider for the replacements:
+# its catalog is account-gated and gemini-3.8-flash /
+# gemini-3.5-flash-lite are not verified there; the explicit
+# GeminiCLI:gemini-2.5-pro route is unaffected.
 
 gemini_3_pro_preview = Model(
     name="gemini-3-pro-preview", base_provider="Google", best_provider="GeminiCLI"
@@ -399,7 +409,9 @@ gemini_3_7_flash = Model(
 )
 
 gemini_3_8_flash = Model(
-    name="gemini-3.8-flash", base_provider="Google", best_provider="Gemini"
+    name="gemini-3.8-flash",
+    base_provider="Google",
+    best_provider=IterListProvider(["Gemini", "GeminiPro"]),
 )
 
 gemini_3_8_pro = Model(
@@ -407,8 +419,16 @@ gemini_3_8_pro = Model(
 )
 
 gemini_3_5_flash_lite = Model(
-    name="gemini-3.5-flash-lite", base_provider="Google", best_provider="Gemini"
+    name="gemini-3.5-flash-lite",
+    base_provider="Google",
+    best_provider=IterListProvider(["Gemini", "GeminiPro"]),
 )
+
+# Legacy Gemini 2.5 names resolve to their verified replacements.
+gemini_2_5_pro = gemini_3_8_flash
+gemini_2_5_flash = gemini_3_5_flash_lite
+ModelRegistry.register(gemini_3_8_flash, aliases=["gemini-2.5-pro"])
+ModelRegistry.register(gemini_3_5_flash_lite, aliases=["gemini-2.5-flash"])
 
 gemini_3_5_flash = Model(
     name="gemini-3.5-flash", base_provider="Google", best_provider="Gemini"
@@ -601,7 +621,7 @@ class ModelUtils:
     convert: Dict[str, Model] = {}
 
     @classmethod
-    def refresh(cls):
+    def refresh(cls) -> None:
         """Refresh the model registry and update convert"""
         cls.convert = ModelRegistry.all_models()
 
@@ -619,7 +639,7 @@ class ModelUtils:
         return model
 
     @classmethod
-    def register_alias(cls, alias: str, model_name: str):
+    def register_alias(cls, alias: str, model_name: str) -> None:
         """Register an alias for a model"""
         ModelRegistry._aliases[alias] = model_name
 
@@ -629,7 +649,7 @@ ModelUtils.convert = ModelRegistry.all_models()
 
 
 # Create a list of all models and their providers
-def _get_best_providers(model: Model) -> List:
+def _get_best_providers(model: Model) -> List[Any]:
     """Get list of working providers for a model"""
     if model.best_provider is None:
         return []
@@ -651,4 +671,4 @@ __models__ = {
 _all_models = list(__models__.keys())
 
 # Backward compatibility - ensure Model.__all__() returns the correct list
-Model.__all__ = staticmethod(lambda: _all_models)
+setattr(Model, "__all__", staticmethod(lambda: _all_models))

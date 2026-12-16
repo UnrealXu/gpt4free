@@ -1,7 +1,7 @@
 import json
 import uuid
 from aiohttp import ClientSession
-from typing import AsyncGenerator
+from typing import Any, Optional, AsyncGenerator
 
 from ...typing import AsyncResult, Messages
 from ..base_provider import AsyncGeneratorProvider, ProviderModelMixin
@@ -25,8 +25,8 @@ class Quillbot(AsyncGeneratorProvider, ProviderModelMixin):
 
     @classmethod
     async def create_async_generator(
-        cls, model: str, messages: Messages, proxy: str = None, **kwargs
-    ) -> AsyncGenerator:
+        cls, model: str, messages: Messages, proxy: Optional[str] = None, **kwargs: Any
+    ) -> AsyncGenerator[Any, Any]:
         conversation_id = str(uuid.uuid4())
         api_url = cls.api_endpoint.format(conversation_id)
 
@@ -75,12 +75,12 @@ class Quillbot(AsyncGeneratorProvider, ProviderModelMixin):
                 response.raise_for_status()
 
                 async for line in response.content:
-                    line = line.decode("utf-8").strip()
-                    if not line:
+                    text = line.decode("utf-8").strip()
+                    if not text:
                         continue
 
                     try:
-                        data = json.loads(line)
+                        data = json.loads(text)
                         if data.get("type") == "content" and "content" in data:
                             yield data["content"]
                     except json.JSONDecodeError:

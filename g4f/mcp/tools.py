@@ -21,13 +21,14 @@ This module provides MCP tool implementations that wrap gpt4free capabilities:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TYPE_CHECKING, cast
 from abc import ABC, abstractmethod
 import asyncio
 import base64
 import fnmatch
 import json
 import os
+import signal
 import re
 import shutil
 import time
@@ -38,11 +39,14 @@ from .. import debug
 from ..har import sanitize_har_text
 from aiohttp import ClientSession
 
+if TYPE_CHECKING:
+    from ..requests.cdp import CDPSession
+
 
 class MCPTool(ABC):
     """Base class for MCP tools"""
 
-    def __init__(self, safe_mode: bool = False, github_token: Optional[str] = None):
+    def __init__(self, safe_mode: bool = False, github_token: Optional[str] = None) -> None:
         """Initialize tool with optional safe mode.
 
         Args:
@@ -129,11 +133,13 @@ class WebSearchTool(MCPTool):
         try:
             # Perform search - query parameter is used for search execution
             # and prompt parameter holds the content to be searched
-            search_results = await anext(
+            from ..Provider.search.DDGS import SearchResults
+
+            search_results = cast(SearchResults, await anext(
                 CachedSearch.create_async_generator(
                     "", [], prompt=query, max_results=max_results, region=region
                 )
-            )
+            ))
 
             return {"query": query, **search_results.get_dict()}
 
@@ -217,6 +223,8 @@ class ImageGenerationTool(MCPTool):
                 return {"error": "Image generation failed: No URL in image data"}
 
             image_url = image_data.url
+            if not isinstance(image_url, str):
+                return {"error": "Image generation failed: No URL in image data"}
 
             template = 'Display the image using this template: <a href="{image}" data-width="{width}" data-height="{height}"><img src="{image}" alt="{prompt}"></a>'
 
@@ -507,6 +515,25 @@ SHELL_DEFAULT_TIMEOUT = 30.0
 SHELL_MAX_OUTPUT = 40_000
 
 
+async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
+    """Kill a shell command started with start_new_session, children included.
+
+    Killing only the shell leaves e.g. ``sleep`` running: it keeps the output
+    pipes open, so waiting for the process would block until it exits.
+    """
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5)
+    except (asyncio.TimeoutError, OSError):
+        pass
+
+
 class ShellExecuteTool(MCPTool):
     """Shell / terminal command execution tool.
 
@@ -594,6 +621,9 @@ class ShellExecuteTool(MCPTool):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 stdin=asyncio.subprocess.DEVNULL,
+                # Own process group, so a timeout kills the command's
+                # children too, not only the shell.
+                start_new_session=os.name == "posix",
             )
         except (OSError, ValueError) as exc:
             return {"error": f"Failed to start command: {exc}"}
@@ -603,22 +633,14 @@ class ShellExecuteTool(MCPTool):
                 process.communicate(), timeout=timeout
             )
         except asyncio.TimeoutError:
-            try:
-                process.kill()
-                await process.wait()
-            except OSError:
-                pass
+            await _kill_process_tree(process)
             return {
                 "error": f"Command timed out after {timeout:g}s and was killed",
                 "command": str(command),
                 "timed_out": True,
             }
         except Exception as exc:
-            try:
-                process.kill()
-                await process.wait()
-            except OSError:
-                pass
+            await _kill_process_tree(process)
             return {"error": f"Command execution failed: {exc}"}
 
         def _decode(data: Optional[bytes]) -> str:
@@ -1714,7 +1736,7 @@ class GrepSearchTool(MCPTool):
                 except Exception:
                     continue
                 for lineno, line in enumerate(lines, 1):
-                    if is_regexp:
+                    if is_regexp and compiled is not None:
                         hit = bool(compiled.search(line))
                     else:
                         hit = pattern.lower() in line.lower()
@@ -1771,13 +1793,13 @@ def resolve_github_token(explicit: Optional[str] = None) -> Optional[str]:
             except (OSError, subprocess.SubprocessError):
                 pass
     if _GH_CLI_CACHE["token"]:
-        return _GH_CLI_CACHE["token"]
+        return cast(str, _GH_CLI_CACHE["token"])
     try:
         from ..Provider.github.sharedTokenManager import SharedTokenManager
         path = SharedTokenManager.getInstance().getCredentialFilePath()
         if path and Path(path).is_file():
             token = json.loads(Path(path).read_text(encoding="utf-8")).get("access_token")
-            if token:
+            if isinstance(token, str) and token:
                 return token
     except Exception:
         pass
@@ -2108,8 +2130,10 @@ class TokenOptimizerTool(MCPTool):
             else None
         )
 
+        from ..typing import Messages
+
         try:
-            saved_tokens, logs = optimize_messages(messages_copy, tools_copy)
+            saved_tokens, logs = optimize_messages(cast(Messages, messages_copy), tools_copy)
         except Exception as exc:
             return {"available": True, "error": f"Optimization failed: {exc}"}
 
@@ -2134,7 +2158,7 @@ class _SharedCDPSession:
 
     _DEFAULT_IDLE_TIMEOUT = 300.0
 
-    def __init__(self, idle_timeout: Optional[float] = None):
+    def __init__(self, idle_timeout: Optional[float] = None) -> None:
         if idle_timeout is None:
             try:
                 idle_timeout = float(
@@ -2143,12 +2167,12 @@ class _SharedCDPSession:
             except (TypeError, ValueError):
                 idle_timeout = self._DEFAULT_IDLE_TIMEOUT
         self.idle_timeout = idle_timeout
-        self._session = None
+        self._session: Optional[CDPSession] = None
         self._lock: Optional[asyncio.Lock] = None
-        self._idle_task: Optional[asyncio.Task] = None
+        self._idle_task: Optional[asyncio.Task[Any]] = None
         self._last_use: float = time.monotonic()
 
-    async def get(self):
+    async def get(self) -> CDPSession:
         """Return the shared session, (re)starting it when necessary."""
         if self._lock is None:
             self._lock = asyncio.Lock()
@@ -2205,13 +2229,13 @@ class _SharedCDPSession:
 
 _shared_browser_session = _SharedCDPSession()
 
-async def _get_shared_cdp_session():
+async def _get_shared_cdp_session() -> CDPSession:
     """Get the shared CDP session and reset its idle timer."""
     session = await _shared_browser_session.get()
     _shared_browser_session.touch()
     return session
 
-async def _get_page_state(session) -> Dict[str, Any]:
+async def _get_page_state(session: CDPSession) -> Dict[str, Any]:
     """Collect common page state (url, title, text excerpt) from a CDP session."""
     state: Dict[str, Any] = {}
     try:
@@ -2506,7 +2530,7 @@ class BrowserClickSelectorTool(MCPTool):
         if not selector:
             return {"error": "selector parameter is required"}
         try:
-            return await _browser_eval(arguments, selector_click_js(selector))
+            return cast(Dict[str, Any], await _browser_eval(arguments, selector_click_js(selector)))
         except Exception as exc:
             return {"error": f"Browser click by selector failed: {exc}"}
 
@@ -2546,7 +2570,7 @@ class BrowserTypeSelectorTool(MCPTool):
                 bool(arguments.get("clear", True)),
                 bool(arguments.get("submit", False)),
             )
-            return await _browser_eval(arguments, js)
+            return cast(Dict[str, Any], await _browser_eval(arguments, js))
         except Exception as exc:
             return {"error": f"Browser type by selector failed: {exc}"}
 
@@ -2575,9 +2599,9 @@ class BrowserSelectSelectorTool(MCPTool):
         if not selector:
             return {"error": "selector parameter is required"}
         try:
-            return await _browser_eval(
+            return cast(Dict[str, Any], await _browser_eval(
                 arguments, selector_select_js(selector, str(arguments.get("value", "")))
-            )
+            ))
         except Exception as exc:
             return {"error": f"Browser select by selector failed: {exc}"}
 

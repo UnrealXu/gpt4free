@@ -60,6 +60,13 @@ import javax.net.ssl.SSLSocket;
  * that certificate, for exactly that host, and cancels every other
  * certificate error.
  *
+ * <p>Two servers can stand behind g4f.local: the container's g4f API
+ * ({@link #CONTAINER_PORT}) when it is installed and healthy, else the
+ * app's own Python server. A cached health probe picks the upstream for
+ * each new connection, so the chat, the container tabs and their storage
+ * (login, cake credits) share one origin and fall back to the app's
+ * server whenever the container's fails.
+ *
  * <p>Without the reverse-bypass proxy feature (old WebView), nothing
  * changes: {@link #isActive()} stays false and the app keeps using
  * {@code http://127.0.0.1:<port>}.
@@ -70,9 +77,18 @@ public final class LocalOrigin {
 
     private static volatile boolean active;
     private static volatile byte[] certDer;
+    private static java.security.PrivateKey privateKey;
+    private static SSLContext clientContext;
     private static SSLContext sslContext;
     private static ServerSocket proxySocket;
     private static int targetPort;
+    /** The container's g4f API (catalog.json api_port). */
+    public static final int CONTAINER_PORT = 1337;
+    private static final long HEALTHY_TTL_MS = 10_000;
+    private static final long UNHEALTHY_TTL_MS = 3_000;
+    private static final Object probeLock = new Object();
+    private static volatile boolean containerHealthy;
+    private static volatile long probedAt;
 
     private LocalOrigin() {}
 
@@ -81,9 +97,121 @@ public final class LocalOrigin {
         return active;
     }
 
-    /** Base URL of the local server, without trailing slash. */
+    /** Probe the container again on the next connection (after it was
+     *  started, so a page opened right away does not use a stale result). */
+    public static void invalidateUpstream() {
+        probedAt = 0;
+    }
+
+    /** True while the container's g4f API answers its version endpoint. */
+    static boolean containerHealthy() {
+        long now = System.currentTimeMillis();
+        synchronized (probeLock) {
+            long ttl = containerHealthy ? HEALTHY_TTL_MS : UNHEALTHY_TTL_MS;
+            if (probedAt != 0 && now - probedAt < ttl) return containerHealthy;
+            boolean healthy = false;
+            java.net.HttpURLConnection c = null;
+            try {
+                c = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:"
+                        + CONTAINER_PORT + "/backend-api/v2/version").openConnection();
+                c.setConnectTimeout(300);
+                c.setReadTimeout(2000);
+                healthy = c.getResponseCode() == 200;
+            } catch (IOException e) {
+                healthy = false;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+            if (healthy != containerHealthy) {
+                Log.i(TAG, "https://" + HOST + " -> " + (healthy
+                        ? "container API on 127.0.0.1:" + CONTAINER_PORT
+                        : "app server on 127.0.0.1:" + targetPort));
+            }
+            containerHealthy = healthy;
+            probedAt = System.currentTimeMillis();
+            return healthy;
+        }
+    }
+
+    /** Base URL of the local server, without trailing slash. The app's
+     *  server speaks only TLS, so without the proxy override it is
+     *  https://127.0.0.1 (the certificate also names 127.0.0.1). */
     public static String baseUrl(int port) {
-        return active ? "https://" + HOST : "http://127.0.0.1:" + port;
+        return active ? "https://" + HOST : "https://127.0.0.1:" + port;
+    }
+
+    /**
+     * Write the g4f.local certificate and its key as PEM files into
+     * {@code dir} (app-private storage) for the app's Python server, which
+     * then serves TLS itself: the app opens no plain-HTTP port. Returns
+     * {cert, key}.
+     */
+    public static synchronized java.io.File[] writeServerCertificate(java.io.File dir) throws Exception {
+        if (certDer == null) createCertificate();
+        dir.mkdirs();
+        java.io.File cert = new java.io.File(dir, "g4f-local.crt");
+        java.io.File key = new java.io.File(dir, "g4f-local.key");
+        writePem(key, "PRIVATE KEY", privateKey.getEncoded());
+        key.setReadable(false, false);
+        key.setReadable(true, true);
+        writePem(cert, "CERTIFICATE", certDer);
+        return new java.io.File[] {cert, key};
+    }
+
+    private static void writePem(java.io.File file, String type, byte[] der) throws IOException {
+        String body = android.util.Base64.encodeToString(der, android.util.Base64.NO_WRAP);
+        StringBuilder pem = new StringBuilder("-----BEGIN " + type + "-----\n");
+        for (int i = 0; i < body.length(); i += 64) {
+            pem.append(body, i, Math.min(body.length(), i + 64)).append('\n');
+        }
+        pem.append("-----END ").append(type).append("-----\n");
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+            out.write(pem.toString().getBytes(StandardCharsets.US_ASCII));
+        }
+    }
+
+    /** TLS client context that trusts exactly our own certificate: used to
+     *  reach the app's server (tunnel and readiness probe) on 127.0.0.1. */
+    public static synchronized SSLContext loopbackClientContext() throws Exception {
+        if (clientContext != null) return clientContext;
+        if (certDer == null) createCertificate();
+        final byte[] expected = certDer;
+        javax.net.ssl.X509TrustManager pinned = new javax.net.ssl.X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType)
+                    throws java.security.cert.CertificateException {
+                throw new java.security.cert.CertificateException("server only");
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType)
+                    throws java.security.cert.CertificateException {
+                if (chain == null || chain.length == 0
+                        || !Arrays.equals(expected, chain[0].getEncoded())) {
+                    throw new java.security.cert.CertificateException("not the g4f.local certificate");
+                }
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        };
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, new javax.net.ssl.TrustManager[] {pinned}, new SecureRandom());
+        clientContext = ctx;
+        return ctx;
+    }
+
+    /** HTTPS connection to the app's own server, pinned to our certificate. */
+    public static java.net.HttpURLConnection openLoopback(String url) throws Exception {
+        javax.net.ssl.HttpsURLConnection c =
+                (javax.net.ssl.HttpsURLConnection) new java.net.URL(url).openConnection();
+        c.setSSLSocketFactory(loopbackClientContext().getSocketFactory());
+        // The pinned certificate is the identity check; it names g4f.local
+        // and 127.0.0.1.
+        c.setHostnameVerifier((host, session) -> "127.0.0.1".equals(host) || HOST.equals(host));
+        return c;
     }
 
     /**
@@ -105,7 +233,7 @@ public final class LocalOrigin {
         }
         try {
             targetPort = port;
-            createCertificate();
+            if (certDer == null) createCertificate();
             proxySocket = new ServerSocket();
             proxySocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 64);
             Thread acceptor = new Thread(LocalOrigin::acceptLoop, "g4f-local-proxy");
@@ -142,7 +270,8 @@ public final class LocalOrigin {
         boolean ourHost = false;
         if (url != null) {
             try {
-                ourHost = HOST.equalsIgnoreCase(android.net.Uri.parse(url).getHost());
+                String host = android.net.Uri.parse(url).getHost();
+                ourHost = HOST.equalsIgnoreCase(host) || "127.0.0.1".equals(host);
             } catch (Exception ignored) {
                 ourHost = false;
             }
@@ -241,21 +370,42 @@ public final class LocalOrigin {
         }
     }
 
-    /** Pipe the decrypted TLS stream to the plain local server and back. */
+    /** Pipe the decrypted TLS stream to the plain local server and back:
+     *  the container's API while it is healthy, else the app's server. */
     private static void tunnel(Socket tls) {
-        Socket upstream = new Socket();
-        try {
-            upstream.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), targetPort), 5000);
-            upstream.setTcpNoDelay(true);
-        } catch (IOException e) {
+        Socket upstream = null;
+        int[] ports = containerHealthy() && targetPort != CONTAINER_PORT
+                ? new int[] {CONTAINER_PORT, targetPort} : new int[] {targetPort};
+        for (int port : ports) {
+            Socket candidate = new Socket();
+            try {
+                candidate.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 5000);
+                candidate.setTcpNoDelay(true);
+                if (port == targetPort) {
+                    // The app's own server speaks only TLS (pinned to our
+                    // certificate); the container's API is plain HTTP.
+                    SSLSocket secure = (SSLSocket) loopbackClientContext().getSocketFactory()
+                            .createSocket(candidate, "127.0.0.1", port, true);
+                    secure.setUseClientMode(true);
+                    secure.startHandshake();
+                    candidate = secure;
+                }
+                upstream = candidate;
+                break;
+            } catch (Exception e) {
+                closeQuietly(candidate);
+                if (port == CONTAINER_PORT) invalidateUpstream();
+            }
+        }
+        if (upstream == null) {
             closeQuietly(tls);
-            closeQuietly(upstream);
             return;
         }
-        Thread back = new Thread(() -> pipe(upstream, tls), "g4f-local-down");
+        final Socket server = upstream;
+        Thread back = new Thread(() -> pipe(server, tls), "g4f-local-down");
         back.setDaemon(true);
         back.start();
-        pipe(tls, upstream);
+        pipe(tls, server);
     }
 
     private static void pipe(Socket from, Socket to) {
@@ -333,7 +483,9 @@ public final class LocalOrigin {
                 utcTime(new Date(now + 365L * 24 * 3600 * 1000))));
         byte[] san = der(0x30, cat(
                 der(0x06, new byte[]{0x55, 0x1D, 0x11}),
-                der(0x04, der(0x30, der(0x82, HOST.getBytes(StandardCharsets.US_ASCII))))));
+                der(0x04, der(0x30, cat(
+                        der(0x82, HOST.getBytes(StandardCharsets.US_ASCII)),
+                        der(0x87, new byte[]{127, 0, 0, 1}))))));
         byte[] extKeyUsage = der(0x30, cat(
                 der(0x06, new byte[]{0x55, 0x1D, 0x25}),
                 der(0x04, der(0x30, der(0x06, new byte[]{
@@ -365,6 +517,7 @@ public final class LocalOrigin {
         SSLContext ctx = SSLContext.getInstance("TLS");
         ctx.init(kmf.getKeyManagers(), null, new SecureRandom());
         sslContext = ctx;
+        privateKey = kp.getPrivate();
         certDer = cert.getEncoded();
     }
 

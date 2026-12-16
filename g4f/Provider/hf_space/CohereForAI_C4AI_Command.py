@@ -11,6 +11,7 @@ from ..helper import format_prompt, get_last_user_message
 from ...providers.response import JsonConversation, TitleGeneration
 from ...errors import ModelNotFoundError
 from ... import debug
+from typing import Any, Optional
 
 
 class CohereForAI_C4AI_Command(AsyncGeneratorProvider, ProviderModelMixin):
@@ -39,7 +40,7 @@ class CohereForAI_C4AI_Command(AsyncGeneratorProvider, ProviderModelMixin):
     }
 
     @classmethod
-    def get_model(cls, model: str) -> str:
+    def get_model(cls, model: str, **kwargs: Any) -> str:
         """Get the internal model name from the user-provided model name."""
 
         if not model:
@@ -69,11 +70,11 @@ class CohereForAI_C4AI_Command(AsyncGeneratorProvider, ProviderModelMixin):
         cls,
         model: str,
         messages: Messages,
-        api_key: str = None,
-        proxy: str = None,
-        conversation: JsonConversation = None,
+        api_key: Optional[str] = None,
+        proxy: Optional[str] = None,
+        conversation: Optional[JsonConversation] = None,
         return_conversation: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> AsyncResult:
         model = cls.get_model(model)
         headers = {
@@ -95,7 +96,7 @@ class CohereForAI_C4AI_Command(AsyncGeneratorProvider, ProviderModelMixin):
         ) as session:
             system_prompt = "\n".join(
                 [
-                    message["content"]
+                    str(message["content"])
                     for message in messages
                     if message["role"] == "system"
                 ]
@@ -133,8 +134,8 @@ class CohereForAI_C4AI_Command(AsyncGeneratorProvider, ProviderModelMixin):
                     raise RuntimeError(node["error"])
                 data = node["data"]
                 message_id = data[data[data[data[0]["messages"]][-1]]["id"]]
-            data = FormData()
-            data.add_field(
+            form_data = FormData()
+            form_data.add_field(
                 "data",
                 json.dumps(
                     {
@@ -150,7 +151,7 @@ class CohereForAI_C4AI_Command(AsyncGeneratorProvider, ProviderModelMixin):
             )
             async with session.post(
                 f"{cls.conversation_url}/{conversation.conversationId}",
-                data=data,
+                data=form_data,
                 proxy=proxy,
             ) as response:
                 await raise_for_status(response)

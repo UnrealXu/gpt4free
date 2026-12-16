@@ -5,7 +5,7 @@ import re
 import json
 import requests
 import os
-from typing import Optional
+from typing import Any, Optional
 from pathlib import Path
 
 from ..template import OpenaiTemplate
@@ -79,7 +79,7 @@ class Ollama(OpenaiTemplate):
     default_reasoning_effort = False
 
     @classmethod
-    async def login(cls, proxy: str = None, timeout: int = 300) -> dict:
+    async def login(cls, proxy: Optional[str] = None, timeout: int = 300) -> dict[str, Any]:
         """Log in to the ollama.com account in the CDP browser.
 
         Wired to the chat UI's Login button: opens ollama.com visible,
@@ -164,7 +164,7 @@ class Ollama(OpenaiTemplate):
             return None
 
     @classmethod
-    async def _create_api_key(cls, page) -> Optional[str]:
+    async def _create_api_key(cls, page: Any) -> Optional[str]:
         """Create an ollama.com API key in the signed-in browser tab.
 
         Only for accounts with a plan: the plan named on ollama.com/settings
@@ -199,10 +199,10 @@ class Ollama(OpenaiTemplate):
         except OSError:
             pass
         debug.log("Ollama: API key created")
-        return api_key
+        return str(api_key)
 
     @staticmethod
-    async def _signed_in(page) -> bool:
+    async def _signed_in(page: Any) -> bool:
         """True once ollama.com/settings opens without a redirect to sign-in.
 
         Independent of the session cookie's name, which changed with the
@@ -220,7 +220,9 @@ class Ollama(OpenaiTemplate):
             return False
 
     @classmethod
-    async def get_quota(cls, api_key: Optional[str] = None) -> Optional[dict]:
+    async def get_quota(  # type: ignore[override]  # None: no signed-in session
+        cls, api_key: Optional[str] = None, **kwargs: Any
+    ) -> Optional[dict[str, Any]]:
         session_cookies = get_cookies("ollama.com", cache_result=False)
         # Only a signed-in session counts ("__Secure-session" before,
         # "wos-session" since WorkOS), not e.g. the anonymous "aid" cookie.
@@ -321,7 +323,7 @@ class Ollama(OpenaiTemplate):
         return f"{host.rstrip('/')}/v1"
 
     @classmethod
-    def get_models(cls, api_key: str = None, base_url: str = None, **kwargs):
+    def get_models(cls, api_key: Optional[str] = None, base_url: Optional[str] = None, **kwargs: Any) -> list[str]:
         if not cls.models:
             cls.models = []
             if not api_key or AppConfig.disable_custom_api_key:
@@ -354,9 +356,9 @@ class Ollama(OpenaiTemplate):
         cls,
         model: str,
         messages: Messages,
-        api_key: str = None,
-        base_url: str = None,
-        **kwargs,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        **kwargs: Any,
     ) -> AsyncResult:
         if not cls.models:
             cls.get_models(api_key=api_key, base_url=base_url)

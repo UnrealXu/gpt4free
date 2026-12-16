@@ -64,6 +64,7 @@ public final class ContainerActivity extends Activity {
     private ContainerService service;
     private boolean bound;
     private WebView contentView;
+    private dev.g4f.android.hash.NativeHasher cakeHasher;
     private StoreView storeView;
     private AddressBar closeButton;
     private Button fullscreenExitButton;
@@ -170,6 +171,14 @@ public final class ContainerActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (!containerUsable()) {
+            // Built without the container, or no rootfs for this ABI (32-bit
+            // phones): the launcher opens the classic chat instead.
+            startActivity(new Intent(this, dev.g4f.android.MainActivity.class)
+                    .putExtra(dev.g4f.android.MainActivity.EXTRA_FROM_LAUNCHER, true));
+            finish();
+            return;
+        }
         // Expose @webview_devtools_remote_<pid> so CDPSession in the container
         // can attach to the app's WebView (no installable Chrome on Android).
         WebView.setWebContentsDebuggingEnabled(isWebViewDebugEnabled());
@@ -181,9 +190,21 @@ public final class ContainerActivity extends Activity {
         AppUpdater.checkOnLaunch(this);
     }
 
+    private boolean containerUsable() {
+        if (!dev.g4f.android.BuildConfig.WITH_CONTAINER) return false;
+        try {
+            ContainerCatalog.load(this);
+            return true;
+        } catch (Exception e) {
+            android.util.Log.i("g4f-container", "container unavailable, opening the classic chat: " + e);
+            return false;
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        if (cakeHasher != null) cakeHasher.setPaused(false);
         // Picks up a downloaded update after the user grants the
         // "install unknown apps" permission in Settings.
         AppUpdater.onResume(this);
@@ -483,7 +504,7 @@ public final class ContainerActivity extends Activity {
             toast(error.getMessage());
             return;
         }
-        openContent("http://127.0.0.1:1337/");
+        openLocal("/");
         activeFixedTab = "home";
         styleTabs();
     }
@@ -501,7 +522,7 @@ public final class ContainerActivity extends Activity {
             toast(error.getMessage());
             return;
         }
-        openContent("http://127.0.0.1:1337/chat/");
+        openLocal("/chat/");
         activeFixedTab = "chat";
         styleTabs();
     }
@@ -520,7 +541,7 @@ public final class ContainerActivity extends Activity {
         } catch (IllegalStateException error) {
             toast(error.getMessage());
         }
-        openContent("http://127.0.0.1:1337/desktop/");
+        openLocal("/desktop/");
         activeFixedTab = "desktop";
         styleTabs();
     }
@@ -967,6 +988,11 @@ public final class ContainerActivity extends Activity {
         });
         contentView.addJavascriptInterface(new DesktopBridge(), "AndroidDesktop");
         contentView.addJavascriptInterface(new AutomationBridge(), "G4FAutomation");
+        // Native cake baking (credits) for WebViews without WebGPU.
+        cakeHasher = new dev.g4f.android.hash.NativeHasher(contentView,
+                "https://" + dev.g4f.android.LocalOrigin.HOST + "/chat",
+                "http://127.0.0.1:" + dev.g4f.android.LocalOrigin.CONTAINER_PORT + "/chat");
+        contentView.addJavascriptInterface(cakeHasher, dev.g4f.android.hash.NativeHasher.JS_NAME);
         contentView.setVisibility(View.GONE);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
@@ -982,9 +1008,23 @@ public final class ContainerActivity extends Activity {
             private boolean probed;
 
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                cakeHasher.onPage(url);
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, android.webkit.SslErrorHandler handler,
+                    android.net.http.SslError error) {
+                // Accepts only the in-memory g4f.local certificate.
+                dev.g4f.android.LocalOrigin.onReceivedSslError(handler, error);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
+                cakeHasher.onPage(url);
                 // Check WebGPU once the container's chat UI is up.
-                if (!probed && url != null && url.startsWith("http://127.0.0.1:1337/chat")) {
+                if (!probed && url != null && (url.startsWith("http://127.0.0.1:1337/chat")
+                        || url.startsWith("https://" + dev.g4f.android.LocalOrigin.HOST + "/chat"))) {
                     probed = true;
                     dev.g4f.android.WebGpuSupport.probe(ContainerActivity.this, view);
                 }
@@ -1009,6 +1049,19 @@ public final class ContainerActivity extends Activity {
                     "<!doctype html><html><body></body></html>",
                     "text/html", "utf-8", null);
         }
+    }
+
+    /** Open a page of the container's g4f API on https://g4f.local, the
+     *  origin the classic chat uses too (shared login and cake credits).
+     *  LocalOrigin tunnels to the container while it is healthy and falls
+     *  back to the app's own server; old WebViews without the proxy
+     *  override keep http://127.0.0.1. */
+    private void openLocal(String path) {
+        dev.g4f.android.LocalOrigin.invalidateUpstream();
+        dev.g4f.android.LocalOrigin.start(dev.g4f.android.MainActivity.PORT, this::runOnUiThread, () ->
+                openContent((dev.g4f.android.LocalOrigin.isActive()
+                        ? "https://" + dev.g4f.android.LocalOrigin.HOST
+                        : "http://127.0.0.1:" + dev.g4f.android.LocalOrigin.CONTAINER_PORT) + path));
     }
 
     private void openContent(String url) {
@@ -1405,7 +1458,14 @@ public final class ContainerActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        if (cakeHasher != null) cakeHasher.setPaused(true);
+    }
+
+    @Override
     protected void onDestroy() {
+        if (cakeHasher != null) cakeHasher.destroy();
         if (bound) {
             if (service != null) service.unregisterListener(serviceListener);
             unbindService(connection);

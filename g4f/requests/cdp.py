@@ -56,10 +56,11 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from typing import Optional, Dict, Any, List, AsyncIterator, Tuple
+from typing import Type, Optional, Dict, Any, List, AsyncIterator, Tuple
 import hashlib
 from urllib.parse import quote_plus, urlparse
 import datetime
+from types import TracebackType
 
 try:
     import aiohttp
@@ -90,7 +91,7 @@ CHROME_USER_AGENT = (
 
 from pathlib import Path
 
-def get_screenshot_dir(datekey: str = None) -> str:
+def get_screenshot_dir(datekey: Optional[str] = None) -> str:
     """Get the screenshot directory, creating it if necessary."""
     try:
         from g4f.image.copy_images import get_media_dir
@@ -228,7 +229,7 @@ def _lightpanda_pid_file() -> str:
     return os.path.join(get_lightpanda_dir(), ".autostart.pid")
 
 
-def _reap_stale_lightpanda():
+def _reap_stale_lightpanda() -> None:
     """Kill a previously auto-started Lightpanda that outlived its parent.
 
     Only the PID recorded in the pid file is touched, so a Lightpanda the
@@ -312,7 +313,8 @@ def _start_lightpanda(host: str, timeout: float = 10.0) -> Optional[int]:
             ) as response:
                 if response.status == 200:
                     debug.log(f"CDP: Lightpanda ready on port {port}")
-                    return port
+                    ready_port: int = port
+                    return ready_port
         except Exception:
             pass
         time.sleep(0.1)
@@ -329,13 +331,13 @@ def _start_lightpanda(host: str, timeout: float = 10.0) -> Optional[int]:
 import threading
 import atexit
 
-_shared_browser_process = None
-_shared_browser_port = None
-_last_shared_browser_port = None  # Port of the last known browser (survives shutdown)
+_shared_browser_process: Optional[subprocess.Popen[bytes]] = None
+_shared_browser_port: Optional[int] = None
+_last_shared_browser_port: Optional[int] = None  # Port of the last known browser (survives shutdown)
 _shared_browser_adopted = False  # True when the browser was found running (not launched by us)
 _shared_browser_lock = threading.Lock()
 _shared_browser_refcount = 0  # Track active CDP sessions for parallel tabs
-_shared_browser_idle_timer = None  # Timer to shut down browser after idle period
+_shared_browser_idle_timer: Optional[threading.Timer] = None  # Timer to shut down browser after idle period
 _SHARED_BROWSER_IDLE_TIMEOUT = 60  # seconds to keep browser alive with zero tabs
 
 
@@ -372,7 +374,7 @@ def _is_firefox_devtools(host: str, port: int) -> bool:
                     return False
                 greeting.extend(chunk)
         message = json.loads(greeting)
-        return message.get("from") == "root" and message.get("applicationType") == "browser"
+        return bool(message.get("from") == "root" and message.get("applicationType") == "browser")
     except (OSError, TimeoutError, ValueError):
         return False
 
@@ -411,11 +413,13 @@ def _close_browser_via_cdp(host: str, port: int, timeout: float = 5.0) -> bool:
         # — their browser WebSocket lives at the root path.
         ws_url = f"ws://{host}:{port}/"
 
-    async def _send_browser_close():
+    async def _send_browser_close() -> bool:
         import aiohttp
 
         async with aiohttp.ClientSession() as session:
-            async with session.ws_connect(ws_url, timeout=timeout) as ws:
+            async with session.ws_connect(
+                ws_url, timeout=aiohttp.ClientWSTimeout(ws_close=timeout)
+            ) as ws:
                 await ws.send_str(json.dumps({"id": 1, "method": "Browser.close"}))
                 # Chrome replies and then closes the socket. Servers that do
                 # not implement Browser.close (Lightpanda: -32601) answer with
@@ -465,7 +469,7 @@ def _close_browser_via_cdp(host: str, port: int, timeout: float = 5.0) -> bool:
     return closed
 
 
-def _kill_shared_browser_process():
+def _kill_shared_browser_process() -> bool:
     """Kill the browser process we launched, if any. Returns True when killed."""
     global _shared_browser_process
     if not _shared_browser_process:
@@ -499,7 +503,7 @@ def _kill_shared_browser_process():
     return True
 
 
-def _terminate_shared_browser():
+def _terminate_shared_browser() -> None:
     """Terminate the shared browser process and reset state."""
     global _shared_browser_process, _shared_browser_port, _shared_browser_adopted
     if _shared_browser_process or _shared_browser_port is not None:
@@ -513,7 +517,7 @@ def _terminate_shared_browser():
     _shared_browser_adopted = False
 
 
-def _close_shared_browser_idle():
+def _close_shared_browser_idle() -> None:
     """Close the shared browser gracefully after the idle timeout.
 
     Only the CDP ``Browser.close`` command is sent — the browser shuts
@@ -545,7 +549,7 @@ def _close_shared_browser_idle():
         _shared_browser_port = None
         _shared_browser_adopted = False
 
-def _schedule_idle_shutdown():
+def _schedule_idle_shutdown() -> None:
     """Schedule browser termination after idle timeout (call under lock)."""
     global _shared_browser_idle_timer
     if _shared_browser_idle_timer:
@@ -562,7 +566,7 @@ def _schedule_idle_shutdown():
     debug.log(f"CDP: Browser.close scheduled in {timeout}s (idle)")
 
 
-def _cancel_idle_shutdown():
+def _cancel_idle_shutdown() -> None:
     """Cancel any pending idle shutdown timer (call under lock)."""
     global _shared_browser_idle_timer
     if _shared_browser_idle_timer:
@@ -570,7 +574,7 @@ def _cancel_idle_shutdown():
         _shared_browser_idle_timer = None
 
 
-def _cleanup_shared_browser():
+def _cleanup_shared_browser() -> None:
     global _shared_browser_refcount, _shared_browser_idle_timer
     if _shared_browser_idle_timer:
         _shared_browser_idle_timer.cancel()
@@ -582,7 +586,7 @@ def _cleanup_shared_browser():
 atexit.register(_cleanup_shared_browser)
 
 
-def acquire_shared_browser_ref():
+def acquire_shared_browser_ref() -> None:
     """Increment the shared browser reference count (call when opening a new tab)."""
     global _shared_browser_refcount
     with _shared_browser_lock:
@@ -608,7 +612,8 @@ def _own_profile_dir() -> Optional[str]:
     try:
         from platformdirs import user_config_dir
 
-        return user_config_dir("g4f-cdp")
+        profile_dir: str = user_config_dir("g4f-cdp")
+        return profile_dir
     except Exception:
         return None
 
@@ -671,7 +676,7 @@ def find_running_cdp_port(host: str) -> Optional[int]:
 
 _PORT_FILE_NAME = "cdp_port.txt"
 
-def _save_browser_port(user_data_dir: str, port: int):
+def _save_browser_port(user_data_dir: str, port: int) -> None:
     """Record the shared browser port next to its profile for later rediscovery."""
     try:
         with open(os.path.join(user_data_dir, _PORT_FILE_NAME), "w") as f:
@@ -722,7 +727,7 @@ def _is_headless_browser(host: str, port: int) -> bool:
             browser = json.loads(response.read().decode("utf-8")).get("Browser", "")
     except Exception:
         return True
-    return browser.lower().startswith("headless")
+    return bool(browser.lower().startswith("headless"))
 
 
 def _replace_headless_browser(host: str, port: int) -> bool:
@@ -760,7 +765,7 @@ def _replace_headless_browser(host: str, port: int) -> bool:
 
 def get_shared_browser(
     host: str,
-    preferred_port: int,
+    preferred_port: Optional[int],
     headless: bool = True,
     proxy: Optional[str] = None,
     browser_args: Optional[List[str]] = None,
@@ -938,9 +943,9 @@ def get_shared_browser(
         # block Chrome. Keep a tail of the last lines for diagnostics.
         stderr_tail: List[str] = []
 
-        def _drain_stderr():
+        def _drain_stderr() -> None:
             try:
-                for line in proc.stderr:
+                for line in proc.stderr or ():
                     stderr_tail.append(line.decode("utf-8", errors="replace"))
                     if len(stderr_tail) > 50:
                         stderr_tail.pop(0)
@@ -1106,7 +1111,7 @@ def _disable_webview_debugging() -> bool:
         debug.log(f"CDP: failed to disable WebView debugging: {e}")
         return False
 
-def _is_control_page(target: dict) -> bool:
+def _is_control_page(target: dict[str, Any]) -> bool:
     """Return True when a DevTools target is the app's chat UI page.
 
     The chat UI is served from the embedded server on the loopback
@@ -1193,7 +1198,7 @@ def _resolve_webview_devtools_socket(timeout: float = 2.0) -> Optional[str]:
             continue
     return None
 
-def _webview_devtools_request(socket_name: str, path: str, timeout: float = 5.0):
+def _webview_devtools_request(socket_name: str, path: str, timeout: float = 5.0) -> Any:
     """HTTP GET against the WebView DevTools server over its abstract Unix socket."""
     import http.client
     import socket as _socket
@@ -1215,9 +1220,11 @@ def _webview_devtools_request(socket_name: str, path: str, timeout: float = 5.0)
 
 # DevTools target ids claimed by active webview-mode sessions, so parallel
 # sessions don't attach to the same freshly created automation WebView.
-_webview_claimed_targets = set()
+_webview_claimed_targets: set[Optional[str]] = set()
 
-async def _webview_bridge_call(socket_name: str, target: dict, expression: str, timeout: float = 10.0):
+async def _webview_bridge_call(
+    socket_name: str, target: dict[str, Any], expression: str, timeout: float = 10.0
+) -> Any:
     """Evaluate a JS expression on a WebView target and return its value.
 
     Used to reach the app's automation bridge (window.G4FAutomation) on the
@@ -1254,14 +1261,14 @@ async def _webview_bridge_call(socket_name: str, target: dict, expression: str, 
     raise TimeoutError("WebView bridge call timed out")
 
 
-def _sanitize_cdp_params(params: dict) -> dict:
+def _sanitize_cdp_params(params: dict[str, Any]) -> dict[str, Any]:
     """Convert CDP command params to JSON-serializable values.
 
     Provider shims (e.g. ``cdp_browser._CdpFetch.RequestPattern``) pass
     objects with a ``to_dict()`` method instead of plain dicts — convert
     them recursively so ``send_json`` can serialize the payload.
     """
-    def convert(value):
+    def convert(value: Any) -> Any:
         if isinstance(value, dict):
             return {k: convert(v) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
@@ -1275,7 +1282,7 @@ def _sanitize_cdp_params(params: dict) -> dict:
 
 # target_id -> live CDPSession (open) / info dict (closed) for the /browser page.
 _open_sessions: Dict[str, "CDPSession"] = {}
-_closed_sessions: Dict[str, dict] = {}
+_closed_sessions: Dict[str, dict[str, Any]] = {}
 
 
 async def _snapshot_session(session: "CDPSession") -> Optional[str]:
@@ -1294,7 +1301,7 @@ async def _snapshot_session(session: "CDPSession") -> Optional[str]:
         return None
 
 
-async def list_session_targets() -> Dict[str, List[dict]]:
+async def list_session_targets() -> Dict[str, List[dict[str, Any]]]:
     """All targets of CDPSessions in this process: ``open`` (live) and ``closed``."""
     opened = []
     for tid, s in list(_open_sessions.items()):
@@ -1328,7 +1335,7 @@ class CDPSession:
         proxy: Optional[str] = None,
         browser_args: Optional[List[str]] = None,
         disable_web_security: Optional[bool] = None,
-    ):
+    ) -> None:
         if port is None:
             port = BrowserConfig.port
         if host is None:
@@ -1348,19 +1355,19 @@ class CDPSession:
         self.user_data_dir = (
             user_data_dir  # Ignored if using shared pool, but kept for compatibility
         )
-        self.process = None
-        self.ws = None
-        self.session = None
-        self.target_id = None
+        self.process: Any = None
+        self.ws: Optional[aiohttp.ClientWebSocketResponse[bool]] = None
+        self.session: Optional[aiohttp.ClientSession] = None
+        self.target_id: Optional[str] = None
         self.id_counter = 0
-        self._receive_task = None
-        self._pending_requests: Dict[int, asyncio.Future] = {}
-        self._event_handlers: Dict[str, List[asyncio.Future]] = {}
-        self._event_queues: Dict[str, List[asyncio.Queue]] = {}
+        self._receive_task: Optional[asyncio.Task[None]] = None
+        self._pending_requests: Dict[int, asyncio.Future[Any]] = {}
+        self._event_handlers: Dict[str, List[asyncio.Future[Any]]] = {}
+        self._event_queues: Dict[str, List[asyncio.Queue[Any]]] = {}
         # When set, only these CDP event methods are dispatched to handlers
         # and queues (e.g. {"Network.webSocketFrameReceived"}). Responses to
         # pending calls are always delivered regardless of this filter.
-        self._event_filter: Optional[set] = None
+        self._event_filter: Optional[set[Any]] = None
         self._closing = False
         self._connection_lost = False
         self._shared_browser_ref_acquired = False
@@ -1387,15 +1394,15 @@ class CDPSession:
         self._cdp_session_id: Optional[str] = None
 
         # Network event loggers
-        self.network_requests: List[dict] = []
-        self.network_responses: List[dict] = []
+        self.network_requests: List[dict[str, Any]] = []
+        self.network_responses: List[dict[str, Any]] = []
 
     @property
     def is_alive(self) -> bool:
         """Return True if the WebSocket is still connected and not closing."""
         return not self._closing and not self._connection_lost and self.ws is not None and not self.ws.closed
 
-    async def start(self):
+    async def start(self) -> Any:
         try:
             result = await self._start()
         except BaseException:
@@ -1405,7 +1412,7 @@ class CDPSession:
             _open_sessions[self.target_id] = self
         return result
 
-    async def _start(self):
+    async def _start(self) -> Any:
         """Connect a CDP target: Android WebView, extension relay or shared Chrome."""
         browser_mode = getattr(BrowserConfig, "browser_mode", None)
         # Extension mode: route through the g4f browser extension relay
@@ -1476,7 +1483,7 @@ class CDPSession:
 
         await self.connect(ws_url)
 
-    async def connect(self, ws_url: str):
+    async def connect(self, ws_url: str) -> None:
         """Connect to the target WebSocket debugger."""
         self.session = aiohttp.ClientSession()
         self.ws = await self.session.ws_connect(ws_url)
@@ -1515,7 +1522,7 @@ class CDPSession:
         # Anti-detect: Inject Stealth Script
         await self.call("Page.addScriptToEvaluateOnNewDocument", source=STEALTH_JS)
 
-    async def _start_via_browser_socket(self):
+    async def _start_via_browser_socket(self) -> None:
         """
         Connect through a browser-level CDP WebSocket.
 
@@ -1634,7 +1641,7 @@ class CDPSession:
             except Exception:
                 pass
 
-    async def _close_browser_socket(self):
+    async def _close_browser_socket(self) -> None:
         """Tear down a browser-level socket session (best effort)."""
         if self._receive_task:
             self._receive_task.cancel()
@@ -1652,7 +1659,7 @@ class CDPSession:
                 pass
             self.session = None
 
-    async def _start_via_extension(self):
+    async def _start_via_extension(self) -> None:
         """
         Connect through the g4f browser extension relay.
 
@@ -1697,7 +1704,7 @@ class CDPSession:
         await self.call("Runtime.enable")
         await self.call("Network.enable")
 
-    async def _start_via_webview(self):
+    async def _start_via_webview(self) -> None:
         """
         Run automation in a dedicated WebView of the Android app.
 
@@ -1780,8 +1787,8 @@ class CDPSession:
         await self.call("Network.enable")
 
     async def _create_webview_target(
-        self, socket_name: str, control: dict, known_targets: list
-    ) -> Optional[dict]:
+        self, socket_name: str, control: dict[str, Any], known_targets: list[Any]
+    ) -> Optional[dict[str, Any]]:
         """Create a dedicated automation WebView (new CDP target) via the app's
         JS bridge and return its DevTools target. Returns None when the bridge
         is unavailable or the target never shows up."""
@@ -1835,7 +1842,7 @@ class CDPSession:
             pass
         return None
 
-    async def _close_webview_target(self):
+    async def _close_webview_target(self) -> None:
         """Tear down this webview-mode session.
 
         Dedicated automation WebViews (created through the app's JS bridge)
@@ -1844,11 +1851,12 @@ class CDPSession:
         sessions attached to the chat UI only navigate back, and debugging is
         disabled when no other page target is left.
         """
+        socket_name = self._webview_socket or ""
         if self._webview_automation_id:
             _webview_claimed_targets.discard(self.target_id)
             control = None
             try:
-                targets = _webview_devtools_request(self._webview_socket, "/json/list")
+                targets = _webview_devtools_request(socket_name, "/json/list")
                 pages = [
                     t for t in (targets or [])
                     if isinstance(t, dict) and t.get("type") == "page"
@@ -1862,7 +1870,7 @@ class CDPSession:
             if control is not None:
                 try:
                     await _webview_bridge_call(
-                        self._webview_socket, control,
+                        socket_name, control,
                         "window.G4FAutomation && window.G4FAutomation.closeTarget(%s)"
                         % json.dumps(self._webview_automation_id),
                     )
@@ -1886,7 +1894,7 @@ class CDPSession:
                     pass
             # Disable WebView debugging when this was the only page left.
             try:
-                targets = _webview_devtools_request(self._webview_socket, "/json/list")
+                targets = _webview_devtools_request(socket_name, "/json/list")
                 pages = [
                     t for t in (targets or [])
                     if isinstance(t, dict) and t.get("type") == "page"
@@ -1896,7 +1904,7 @@ class CDPSession:
             except Exception:
                 pass  # Socket gone — debugging already disabled
 
-    def _dispatch_message(self, data: dict):
+    def _dispatch_message(self, data: dict[str, Any]) -> None:
         """Route a decoded CDP message to pending calls and event listeners."""
         if "id" in data:
             req_id = data["id"]
@@ -1944,7 +1952,7 @@ class CDPSession:
                     except asyncio.QueueFull:
                         logger.debug("CDP: event queue full — dropping event")
 
-    async def _receiver_loop(self):
+    async def _receiver_loop(self) -> None:
         """Listen for WebSocket messages.
 
         A single malformed or unexpected message must never kill the
@@ -1952,6 +1960,8 @@ class CDPSession:
         session stays alive for subsequent events.
         """
         try:
+            if self.ws is None:
+                raise RuntimeError("CDPSession is not connected")
             async for msg in self.ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     raw = msg.data
@@ -1988,7 +1998,7 @@ class CDPSession:
         finally:
             self._connection_lost = True
 
-    async def call(self, method: str, _browser_level: bool = False, **params) -> dict:
+    async def call(self, method: str, _browser_level: bool = False, **params: Any) -> dict[str, Any]:
         """Call a CDP method and wait for its result.
 
         On a browser-level socket (flat session mode) the call is routed to
@@ -2027,7 +2037,7 @@ class CDPSession:
         finally:
             self._pending_requests.pop(req_id, None)
 
-    async def wait_for_event(self, method: str, timeout: float = 30.0) -> dict:
+    async def wait_for_event(self, method: str, timeout: float = 30.0) -> dict[str, Any]:
         """Wait for a specific CDP event to fire (one-time)."""
         fut = asyncio.get_running_loop().create_future()
         if method not in self._event_handlers:
@@ -2040,13 +2050,13 @@ class CDPSession:
             self._event_handlers[method].remove(fut)
             raise TimeoutError(f"Timeout waiting for event {method}")
 
-    def add_event_handler(self, method: str, queue: asyncio.Queue):
+    def add_event_handler(self, method: str, queue: asyncio.Queue[Any]) -> None:
         """Add a persistent event listener that pushes events to an asyncio.Queue."""
         if method not in self._event_queues:
             self._event_queues[method] = []
         self._event_queues[method].append(queue)
 
-    def set_event_filter(self, methods: Optional[List[str]]):
+    def set_event_filter(self, methods: Optional[List[str]]) -> None:
         """Restrict event dispatch to the given CDP event methods.
 
         Pass ``None`` to receive all events again. Responses to pending
@@ -2054,7 +2064,7 @@ class CDPSession:
         """
         self._event_filter = set(methods) if methods is not None else None
 
-    def remove_event_handler(self, method: str, queue: asyncio.Queue):
+    def remove_event_handler(self, method: str, queue: asyncio.Queue[Any]) -> None:
         """Remove a persistent event listener."""
         if method in self._event_queues and queue in self._event_queues[method]:
             self._event_queues[method].remove(queue)
@@ -2070,26 +2080,27 @@ class CDPSession:
             raise RuntimeError(f"JavaScript evaluation failed: {res}")
         return res.get("result", {}).get("value")
 
-    async def wrapped_js(self, expression: str) -> str:
+    async def wrapped_js(self, expression: str) -> Any:
         return await self.evaluate_js(f"(async () => {{ {expression}; }})()")
 
-    async def get_cookies(self, urls: Optional[List[str]] = None) -> dict:
+    async def get_cookies(self, urls: Optional[List[str]] = None) -> dict[str, Any]:
         """Retrieve all cookies from the browser as a name-value dict."""
         cookies = await self.get_cookies_list(urls=urls)
         return {c["name"]: c["value"] for c in cookies}
 
-    async def get_cookies_list(self, urls: Optional[List[str]] = None) -> List[dict]:
+    async def get_cookies_list(self, urls: Optional[List[str]] = None) -> List[dict[str, Any]]:
         """Retrieve full cookie objects from the browser session."""
-        params = {}
+        params: dict[str, Any] = {}
         if urls:
             params["urls"] = urls
         res = await self.call("Network.getCookies", **params)
-        return res.get("cookies", [])
+        cookies: List[dict[str, Any]] = res.get("cookies", [])
+        return cookies
 
-    async def set_cookies(self, cookies: List[dict]):
+    async def set_cookies(self, cookies: List[dict[str, Any]]) -> None:
         """Set cookies in the browser session."""
         for cookie in cookies:
-            params = {
+            params: dict[str, Any] = {
                 "name": cookie.get("name"),
                 "value": cookie.get("value"),
                 "domain": cookie.get("domain"),
@@ -2102,7 +2113,7 @@ class CDPSession:
             params = {k: v for k, v in params.items() if v is not None}
             await self.call("Network.setCookie", **params)
 
-    async def set_cookies_bulk(self, cookies: List[dict]) -> int:
+    async def set_cookies_bulk(self, cookies: List[dict[str, Any]]) -> int:
         """Set many cookies at once, falling back to one call per cookie.
 
         ``Network.setCookies`` is a single round trip, which matters on
@@ -2142,21 +2153,22 @@ class CDPSession:
 
     async def get_user_agent(self) -> str:
         """Retrieve the current browser user agent."""
-        return await self.evaluate_js("navigator.userAgent")
+        user_agent: str = await self.evaluate_js("navigator.userAgent")
+        return user_agent
 
-    async def navigate(self, url: str):
+    async def navigate(self, url: str) -> None:
         """Navigate to a URL and wait for it to load."""
 
         await self.call("Page.navigate", url=url)
         await self.wait_for_load()
 
-    async def reload(self):
+    async def reload(self) -> None:
         """Reload the current page and wait for it to load."""
 
         await self.call("Page.reload")
         await self.wait_for_load()
 
-    async def wait_for_load(self):
+    async def wait_for_load(self) -> None:
         # Attach the listener and check readiness in a single evaluation so a
         # page that already finished loading (or loads while we evaluate)
         # resolves immediately instead of waiting for a 'load' event that
@@ -2177,7 +2189,7 @@ class CDPSession:
         Uses Network.requestWillBeSent / Network.loadingFinished events to track
         in-flight requests. Returns True if the network went idle, False on timeout.
         """
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
         self.add_event_handler("Network.requestWillBeSent", queue)
         self.add_event_handler("Network.loadingFinished", queue)
         self.add_event_handler("Network.loadingFailed", queue)
@@ -2216,11 +2228,11 @@ class CDPSession:
             self.remove_event_handler("Network.loadingFinished", queue)
             self.remove_event_handler("Network.loadingFailed", queue)
 
-    async def mouse_move(self, x: int, y: int):
+    async def mouse_move(self, x: int, y: int) -> None:
         """Simulate a mouse movement to the given coordinates."""
         await self.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
 
-    async def click(self, x: int, y: int, delay: float = 0.05):
+    async def click(self, x: int, y: int, delay: float = 0.05) -> None:
         """Simulate a realistic mouse click at the given coordinates."""
         await self.mouse_move(x, y)
         await asyncio.sleep(0.02)
@@ -2365,11 +2377,11 @@ if (acceptBtns && acceptBtns.length > 0) {{
 }}
 return clickedTexts.join(', ');
 """
-        return await self.wrapped_js(
+        return bool(await self.wrapped_js(
             js_code
-        )
+        ))
 
-    async def insert_text_and_submit(self, text = "") -> bool:
+    async def insert_text_and_submit(self, text: str = "") -> bool:
         """Insert text into the appropriate input field and submit it."""
 
         js_code = """
@@ -2503,7 +2515,7 @@ return (
             debug.error("Failed to click accept button:", e)
         return False
 
-    async def bypass_turnstile(self):
+    async def bypass_turnstile(self) -> None:
         """Execute a sequence of anti-detect actions to bypass Cloudflare Turnstile."""
         import random
 
@@ -2545,7 +2557,7 @@ return (
             await self.call("Network.enable")
             await self.call("Runtime.enable")
 
-    async def capture_screenshot(self, url: str, n: int = 3) -> AsyncIterator[str]:
+    async def capture_screenshot(self, url: str, n: int = 3) -> Optional[str]:
         """Navigate to a URL and capture a screenshot, caching the result."""
 
         url_without_suffix = url[:-7] if url.endswith("_2.webp") or url.endswith("_3.webp") else url
@@ -2647,7 +2659,7 @@ return (
         Path(filepath).write_bytes(image_bytes)
         return filepath
 
-    async def close(self):
+    async def close(self) -> None:
         """Close this tab, then release its shared-browser reference.
 
         The reference is released even when closing the tab fails, so the
@@ -2663,7 +2675,7 @@ return (
                 self._shared_browser_ref_acquired = False
                 release_shared_browser_ref()
 
-    async def _close_tab(self):
+    async def _close_tab(self) -> None:
         """Close WebSocket session and close this tab only.
 
         The shared browser process is kept alive as long as other CDP sessions
@@ -2676,7 +2688,7 @@ return (
         UI) only navigate the WebView back to its initial URL.
         """
         if self.target_id and self.target_id in _open_sessions and self.is_alive:
-            info: dict = {"title": "", "url": "", "closed_at": time.time()}
+            info: dict[str, Any] = {"title": "", "url": "", "closed_at": time.time()}
             try:
                 info["url"] = await asyncio.wait_for(self.evaluate_js("location.href"), 3)
                 info["title"] = await asyncio.wait_for(self.evaluate_js("document.title"), 3)
@@ -2749,9 +2761,9 @@ return (
                     pass
             self.target_id = None
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> CDPSession:
         await self.start()
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type: Optional[Type[BaseException]], exc_val: Optional[BaseException], exc_tb: Optional[TracebackType]) -> None:
         await self.close()

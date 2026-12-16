@@ -11,7 +11,18 @@ import asyncio
 import base64
 import os
 import time
-from typing import AsyncIterator, Awaitable, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Iterable,
+    Iterator,
+    Optional,
+    TypeVar,
+    Union,
+    cast,
+)
 
 import aiohttp
 
@@ -34,20 +45,28 @@ from . import types as _types
 from .types import Client as _BaseClient
 from .factory import ClientFactory, create_custom_provider
 
+if TYPE_CHECKING:
+    from ..models import Model as _Model
+
 __all__ = ["Client", "AsyncClient", "ClientFactory", "create_custom_provider"]
 
-try:
-    anext  # Python 3.8+
-except NameError:
-
-    async def anext(aiter):
-        try:
-            return await aiter.__anext__()
-        except StopAsyncIteration:
-            raise StopIteration
+_T = TypeVar("_T")
 
 
-async def _first_and_close(aiter):
+def _first_and_close_sync(iterator: Iterator[_T]) -> _T:
+    """Sync twin of _first_and_close: first item, then close the stream.
+
+    Taking only ``next(gen)`` abandons the generator suspended at its
+    yield, so its finally (closing the provider) would only run at GC
+    time, possibly after the provider's event loop is gone.
+    """
+    try:
+        return next(iterator)
+    finally:
+        _helper.safe_close(iterator)
+
+
+async def _first_and_close(aiter: AsyncIterator[_T]) -> _T:
     """Return the first item of an async generator and close it.
 
     Taking only ``anext(gen)`` abandons the generator suspended at its
@@ -58,7 +77,8 @@ async def _first_and_close(aiter):
     try:
         return await anext(aiter)
     finally:
-        await aiter.aclose()
+        # Callers pass async generators; AsyncIterator has no aclose().
+        await getattr(aiter, "aclose")()
 
 
 class Client(_BaseClient):
@@ -66,7 +86,7 @@ class Client(_BaseClient):
         self,
         provider: Optional[_ProviderType] = None,
         media_provider: Optional[_ProviderType] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         if self.base_url and provider is None:
@@ -84,31 +104,35 @@ class Client(_BaseClient):
 
 
 class Completions:
-    def __init__(self, client: Client, provider: Optional[_ProviderType] = None):
+    def __init__(self, client: Client, provider: Optional[_ProviderType] = None) -> None:
         self.client: Client = client
-        self.provider: _ProviderType = provider
+        self.provider: Optional[_ProviderType] = provider
 
     def create(
         self,
         messages: _Messages,
-        model: str = "",
+        model: Union[str, _Model] = "",
         provider: Optional[_ProviderType] = None,
         stream: Optional[bool] = False,
         proxy: Optional[str] = None,
         image: Optional[_ImageType] = None,
         image_name: Optional[str] = None,
-        response_format: Optional[dict] = None,
+        response_format: Optional[dict[str, Any]] = None,
         max_tokens: Optional[int] = None,
         stop: Optional[Union[list[str], str]] = None,
         ignore_stream: Optional[bool] = False,
         raw: Optional[bool] = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> _stubs.ChatCompletion:
         if isinstance(messages, str):
             messages = [{"role": "user", "content": messages}]
         _response.resolve_media(kwargs, image, image_name)
-        if hasattr(model, "name"):
-            model = model.get_long_name()
+        # Model objects are accepted too; anything else passes through as is.
+        model_name: str = (
+            model.get_long_name()
+            if not isinstance(model, str) and hasattr(model, "name")
+            else cast(str, model)
+        )
         if provider is None:
             provider = self.provider
             if provider is None:
@@ -125,7 +149,7 @@ class Completions:
 
         response = iter_run_tools(
             provider,
-            model=model,
+            model=model_name,
             messages=messages,
             stream=stream,
             **_helper.filter_none(
@@ -139,62 +163,85 @@ class Completions:
         )
 
         provider_info = _provider_response.ProviderInfo(
-            **provider.get_dict(), model=model
+            **provider.get_dict(), model=model_name
         )
 
-        def fallback(response):
+        def fallback(
+            response: Iterable[Any],
+        ) -> _response.ChatCompletionResponseType:
             return _response.iter_response(
-                response, stream, response_format, max_tokens, stop, provider_info
+                iter(response),
+                bool(stream),
+                response_format,
+                max_tokens,
+                stop,
+                provider_info,
             )
 
         if raw:
 
-            def raw_response(response):
-                chunks = []
+            def raw_response(response: Iterator[Any]) -> Iterator[Any]:
+                chunks: list[Any] = []
                 started = False
-                for chunk in response:
-                    if isinstance(chunk, _provider_response.JsonResponse):
-                        yield chunk
-                        started = True
-                    else:
-                        chunks.append(chunk)
+                try:
+                    for chunk in response:
+                        if isinstance(chunk, _provider_response.JsonResponse):
+                            yield chunk
+                            started = True
+                        else:
+                            chunks.append(chunk)
+                finally:
+                    # Consumer close() / early exit must close the
+                    # provider generator, not abandon it to the GC.
+                    _helper.safe_close(response)
                 if not started:
-                    for chunk in fallback(chunks):
-                        yield chunk
+                    fallback_iter = fallback(chunks)
+                    try:
+                        yield from fallback_iter
+                    finally:
+                        _helper.safe_close(fallback_iter)
 
+            # The declared return type covers the non-stream case; with
+            # stream=True callers get an iterator of chunks.
             if stream:
-                return raw_response(response)
-            return next(raw_response(response))
+                return cast(_stubs.ChatCompletion, raw_response(response))
+            return cast(
+                _stubs.ChatCompletion, _first_and_close_sync(raw_response(response))
+            )
         if stream:
-            return fallback(response)
-        return next(fallback(response))
+            return cast(_stubs.ChatCompletion, fallback(response))
+        return cast(_stubs.ChatCompletion, _first_and_close_sync(fallback(response)))
 
     def stream(
-        self, messages: _Messages, model: str = "", **kwargs
+        self, messages: _Messages, model: str = "", **kwargs: Any
     ) -> _types.IterResponse:
-        return self.create(messages, model, stream=True, **kwargs)
+        # create() is declared to return ChatCompletion, but with
+        # stream=True it returns the chunk iterator (see create()).
+        return cast(
+            _types.IterResponse, self.create(messages, model, stream=True, **kwargs)
+        )
 
 
 class Chat:
     completions: Completions
 
-    def __init__(self, client: Client, provider: Optional[_ProviderType] = None):
+    def __init__(self, client: Client, provider: Optional[_ProviderType] = None) -> None:
         self.completions = Completions(client, provider)
 
 
 class Images:
-    def __init__(self, client: Client, provider: Optional[_ProviderType] = None):
-        self.client: Client = client
+    def __init__(self, client: Client, provider: Optional[_ProviderType] = None) -> None:
+        self.client: Union[Client, AsyncClient] = client
         self.provider: Optional[_ProviderType] = provider
 
     def generate(
         self,
         prompt: str,
-        model: str = None,
+        model: Optional[str] = None,
         provider: Optional[_ProviderType] = None,
         response_format: Optional[str] = None,
         proxy: Optional[str] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> _stubs.ImagesResponse:
         """
         Synchronous generate method that runs the async_generate method in an event loop.
@@ -211,14 +258,20 @@ class Images:
         provider: Optional[_ProviderType],
         default: _ProviderType,
     ) -> _ProviderType:
+        provider_handler: Union[_ProviderType, str, None]
         if provider is None:
             provider_handler = self.provider
             if provider_handler is None:
-                provider_handler = self.client.models.get(model, default)
+                provider_handler = (
+                    default if model is None else self.client.models.get(model, default)
+                )
         else:
             provider_handler = provider
         if isinstance(provider_handler, str):
             provider_handler = _service.convert_to_provider(provider_handler)
+        if provider_handler is None:
+            # An empty provider name resolves to nothing: use the default.
+            return default
         return provider_handler
 
     async def async_generate(
@@ -229,7 +282,7 @@ class Images:
         response_format: Optional[str] = None,
         proxy: Optional[str] = None,
         api_key: Optional[str] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> _stubs.ImagesResponse:
         from ..Provider import PollinationsImage
 
@@ -288,14 +341,16 @@ class Images:
         self,
         provider_handler: _ProviderType,
         provider_name: str,
-        model: str,
+        model: Optional[str],
         prompt: str,
         prompt_prefix: str = "Generate a image: ",
-        api_key: str = None,
-        **kwargs,
-    ) -> _provider_response.MediaResponse:
+        api_key: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Optional[_provider_response.MediaResponse]:
         messages = [{"role": "user", "content": f"{prompt_prefix}{prompt}"}]
-        items: list[_provider_response.MediaResponse] = []
+        items: list[
+            Union[_provider_response.MediaResponse, _provider_response.AudioResponse]
+        ] = []
         if isinstance(api_key, dict):
             api_key = api_key.get(provider_handler.get_parent())
         if hasattr(provider_handler, "create_async_generator"):
@@ -326,7 +381,7 @@ class Images:
             raise ValueError(
                 f"Provider {provider_name} does not support image generation"
             )
-        urls = []
+        urls: list[str] = []
         for item in items:
             if isinstance(item, _provider_response.AudioResponse):
                 urls.append(item.to_uri())
@@ -337,17 +392,18 @@ class Images:
         if not urls:
             return None
         alt = getattr(items[0], "alt", "")
-        return _provider_response.MediaResponse(urls, alt, items[0].options)
+        # Only a container for urls/alt/options here; never rendered via str().
+        return _provider_response.MediaResponse(urls, alt, items[0].options)  # type: ignore[abstract]
 
     def create_variation(
         self,
         image: _ImageType,
-        image_name: str = None,
+        image_name: Optional[str] = None,
         prompt: str = "Create a variation of this image",
-        model: str = None,
+        model: Optional[str] = None,
         provider: Optional[_ProviderType] = None,
         response_format: Optional[str] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> _stubs.ImagesResponse:
         return run_async(
             self.async_create_variation(
@@ -365,13 +421,13 @@ class Images:
         self,
         *,
         image: _ImageType,
-        image_name: str = None,
+        image_name: Optional[str] = None,
         prompt: str = "Create a variation of this image",
         model: Optional[str] = None,
         provider: Optional[_ProviderType] = None,
         response_format: Optional[str] = None,
         proxy: Optional[str] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> _stubs.ImagesResponse:
         from ..Provider import OpenaiAccount
 
@@ -420,11 +476,11 @@ class Images:
     async def _process_image_response(
         self,
         response: _provider_response.MediaResponse,
-        model: str,
+        model: Optional[str],
         provider: str,
         download_media: bool,
         response_format: Optional[str] = None,
-        proxy: str = None,
+        proxy: Optional[str] = None,
     ) -> _stubs.ImagesResponse:
         if response_format == "url":
             # Return original URLs without saving locally
@@ -471,13 +527,13 @@ class Images:
             )
         else:
             # Save locally for None (default) case
-            images = response.get_list()
+            urls = response.get_list()
             if (
                 download_media
                 or response.get("cookies")
                 or response.get("headers")
             ):
-                images = await _copy_images.copy_media(
+                urls = await _copy_images.copy_media(
                     response.get_list(),
                     response.get("cookies"),
                     response.get("headers"),
@@ -486,7 +542,7 @@ class Images:
                 )
             images = [
                 _stubs.Image.model_construct(url=image, revised_prompt=response.alt)
-                for image in images
+                for image in urls
             ]
 
         return _stubs.ImagesResponse.model_construct(
@@ -499,7 +555,7 @@ class AsyncClient(_BaseClient):
         self,
         provider: Optional[_ProviderType] = None,
         media_provider: Optional[_ProviderType] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.chat: AsyncChat = AsyncChat(self, provider)
@@ -515,36 +571,40 @@ class AsyncClient(_BaseClient):
 class AsyncChat:
     completions: AsyncCompletions
 
-    def __init__(self, client: AsyncClient, provider: Optional[_ProviderType] = None):
+    def __init__(self, client: AsyncClient, provider: Optional[_ProviderType] = None) -> None:
         self.completions = AsyncCompletions(client, provider)
 
 
 class AsyncCompletions:
-    def __init__(self, client: AsyncClient, provider: Optional[_ProviderType] = None):
+    def __init__(self, client: AsyncClient, provider: Optional[_ProviderType] = None) -> None:
         self.client: AsyncClient = client
-        self.provider: _ProviderType = provider
+        self.provider: Optional[_ProviderType] = provider
 
     def create(
         self,
         messages: _Messages,
-        model: str = "",
+        model: Union[str, _Model] = "",
         provider: Optional[_ProviderType] = None,
         stream: Optional[bool] = False,
         proxy: Optional[str] = None,
         image: Optional[_ImageType] = None,
         image_name: Optional[str] = None,
-        response_format: Optional[dict] = None,
+        response_format: Optional[dict[str, Any]] = None,
         max_tokens: Optional[int] = None,
         stop: Optional[Union[list[str], str]] = None,
         ignore_stream: Optional[bool] = False,
         raw: Optional[bool] = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Awaitable[_stubs.ChatCompletion]:
         if isinstance(messages, str):
             messages = [{"role": "user", "content": messages}]
         _response.resolve_media(kwargs, image, image_name)
-        if hasattr(model, "name"):
-            model = model.get_long_name()
+        # Model objects are accepted too; anything else passes through as is.
+        model_name: str = (
+            model.get_long_name()
+            if not isinstance(model, str) and hasattr(model, "name")
+            else cast(str, model)
+        )
         if provider is None:
             provider = self.provider
             if provider is None:
@@ -561,7 +621,7 @@ class AsyncCompletions:
 
         response = async_iter_run_tools(
             provider,
-            model=model,
+            model=model_name,
             messages=messages,
             stream=stream,
             **_helper.filter_none(
@@ -574,18 +634,25 @@ class AsyncCompletions:
             **kwargs,
         )
 
-        def fallback(response):
+        def fallback(
+            response: AsyncIterator[Any],
+        ) -> _response.AsyncChatCompletionResponseType:
             provider_info = _provider_response.ProviderInfo(
-                **provider.get_dict(), model=model
+                **provider.get_dict(), model=model_name
             )
             return _response.async_iter_response(
-                response, stream, response_format, max_tokens, stop, provider_info
+                response,
+                bool(stream),
+                response_format,
+                max_tokens,
+                stop,
+                provider_info,
             )
 
         if raw:
 
-            async def raw_response(response):
-                chunks = []
+            async def raw_response(response: AsyncIterator[Any]) -> AsyncIterator[Any]:
+                chunks: list[Any] = []
                 started = False
                 try:
                     async for chunk in response:
@@ -600,43 +667,50 @@ class AsyncCompletions:
                     async for chunk in fallback(_to_async_iterator(chunks)):
                         yield chunk
 
+            # The declared return type covers the non-stream case; with
+            # stream=True callers get an async iterator of chunks.
             if stream:
-                return raw_response(response)
+                return cast(Awaitable[_stubs.ChatCompletion], raw_response(response))
             return _first_and_close(raw_response(response))
         if stream:
-            return fallback(response)
-        return _first_and_close(fallback(response))
+            return cast(Awaitable[_stubs.ChatCompletion], fallback(response))
+        return cast(
+            Awaitable[_stubs.ChatCompletion], _first_and_close(fallback(response))
+        )
 
     def stream(
-        self, messages: _Messages, model: str = "", **kwargs
+        self, messages: _Messages, model: str = "", **kwargs: Any
     ) -> AsyncIterator[_stubs.ChatCompletionChunk]:
-        return self.create(messages, model, stream=True, **kwargs)
+        return cast(
+            AsyncIterator[_stubs.ChatCompletionChunk],
+            self.create(messages, model, stream=True, **kwargs),
+        )
 
 
 class AsyncImages(Images):
-    def __init__(self, client: AsyncClient, provider: Optional[_ProviderType] = None):
+    def __init__(self, client: AsyncClient, provider: Optional[_ProviderType] = None) -> None:
         self.client: AsyncClient = client
         self.provider: Optional[_ProviderType] = provider
 
-    async def generate(
+    async def generate(  # type: ignore[override]  # async counterpart of Images.generate
         self,
         prompt: str,
         model: Optional[str] = None,
         provider: Optional[_ProviderType] = None,
         response_format: Optional[str] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> _stubs.ImagesResponse:
         return await self.async_generate(
             prompt, model, provider, response_format, **kwargs
         )
 
-    async def create_variation(
+    async def create_variation(  # type: ignore[override]  # async counterpart of Images.create_variation
         self,
         image: _ImageType,
-        model: str = None,
-        provider: _ProviderType = None,
+        model: Optional[str] = None,
+        provider: Optional[_ProviderType] = None,
         response_format: Optional[str] = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> _stubs.ImagesResponse:
         return await self.async_create_variation(
             image=image,

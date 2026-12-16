@@ -28,7 +28,7 @@ import json
 import os
 import shutil
 import tempfile
-from typing import Optional
+from typing import Any, Optional, NoReturn, cast
 
 from ...typing import AsyncResult, Messages, MediaListType
 from ...errors import MissingAuthError, MissingRequirementsError, RateLimitError, ResponseError
@@ -59,7 +59,7 @@ class ToolServer:
     stopped as soon as Claude has asked for a tool, so the call reaches the
     client instead."""
 
-    def __init__(self, tools: list):
+    def __init__(self, tools: list[Any]) -> None:
         self.tools = []
         for tool in tools or []:
             function = tool.get("function", tool) if isinstance(tool, dict) else None
@@ -70,26 +70,29 @@ class ToolServer:
                 "description": function.get("description") or "",
                 "inputSchema": function.get("parameters") or {"type": "object", "properties": {}},
             })
-        self.server = None
+        self.server: Optional[asyncio.Server] = None
         self.closed = asyncio.Event()
 
     async def __aenter__(self) -> "ToolServer":
         self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
         return self
 
-    async def __aexit__(self, *exc):
+    async def __aexit__(self, *exc: Any) -> None:
         self.closed.set()
-        self.server.close()
+        if self.server is not None:
+            self.server.close()
 
     @property
     def url(self) -> str:
+        if self.server is None:
+            raise RuntimeError("ToolServer is not running")
         port = self.server.sockets[0].getsockname()[1]
         return f"http://127.0.0.1:{port}/mcp"
 
     def mcp_config(self) -> str:
         return json.dumps({"mcpServers": {TOOL_SERVER: {"type": "http", "url": self.url}}})
 
-    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             while not self.closed.is_set():
                 request_line = await reader.readline()
@@ -125,7 +128,7 @@ class ToolServer:
         finally:
             writer.close()
 
-    def _handle(self, message: dict) -> Optional[dict]:
+    def _handle(self, message: dict[str, Any]) -> Optional[dict[str, Any]]:
         if "id" not in message:
             return None  # notification
         method = message.get("method")
@@ -145,7 +148,7 @@ class ToolServer:
         return {"jsonrpc": "2.0", "id": message["id"], "result": result}
 
     @staticmethod
-    def _send(writer: asyncio.StreamWriter, status: int, payload: Optional[dict]):
+    def _send(writer: asyncio.StreamWriter, status: int, payload: Optional[dict[str, Any]]) -> None:
         body = json.dumps(payload).encode() if payload is not None else b""
         reason = {200: "OK", 202: "Accepted", 400: "Bad Request", 405: "Method Not Allowed"}[status]
         headers = [f"HTTP/1.1 {status} {reason}", f"Content-Length: {len(body)}"]
@@ -154,7 +157,7 @@ class ToolServer:
         writer.write(("\r\n".join(headers) + "\r\n\r\n").encode() + body)
 
 
-def _tool_choice_prompt(tool_choice) -> str:
+def _tool_choice_prompt(tool_choice: Any) -> str:
     if tool_choice == "required":
         return "\n\nAnswer by calling one of the available tools."
     if isinstance(tool_choice, dict):
@@ -167,15 +170,16 @@ def _tool_choice_prompt(tool_choice) -> str:
 def _history(messages: Messages) -> Messages:
     """Chat messages with tool calls and tool results spelled out, so the
     transcript sent to the CLI shows what was called and what came back."""
-    names = {}
-    history = []
+    names: dict[Optional[str], Any] = {}
+    history: Messages = []
     for message in messages:
         role = message.get("role")
         if role in ("system", "developer"):
             continue
-        if role == "assistant" and message.get("tool_calls"):
+        tool_calls = message.get("tool_calls")
+        if role == "assistant" and tool_calls:
             parts = [to_string(message.get("content"))] if message.get("content") else []
-            for call in message["tool_calls"]:
+            for call in tool_calls:
                 function = call.get("function") or {}
                 names[call.get("id")] = function.get("name")
                 parts.append(
@@ -199,7 +203,7 @@ def get_cli_path() -> Optional[str]:
     return os.environ.get("CLAUDE_CLI_PATH") or shutil.which("claude")
 
 
-def _cli_env() -> dict:
+def _cli_env() -> dict[str, Any]:
     env = dict(os.environ)
     # An API key would make the CLI bill the API instead of the plan, and the
     # nesting markers make it refuse to start inside a Claude Code session.
@@ -237,16 +241,16 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
     }
 
     #: Last rate-limit report from the CLI (plan usage windows), for get_quota.
-    rate_limit_info: dict = {}
+    rate_limit_info: dict[str, Any] = {}
 
     @classmethod
-    def get_models(cls, **kwargs) -> list[str]:
+    def get_models(cls, **kwargs: Any) -> list[str]:
         if get_cli_path() and not cls.live:
             cls.live += 1
         return cls.models
 
     @classmethod
-    async def get_auth_status(cls) -> dict:
+    async def get_auth_status(cls) -> dict[str, Any]:
         cli = get_cli_path()
         if not cli:
             raise MissingRequirementsError(
@@ -260,12 +264,12 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
         )
         out, _ = await proc.communicate()
         try:
-            return json.loads(out)
+            return cast(dict[str, Any], json.loads(out))
         except json.JSONDecodeError:
             return {"loggedIn": False}
 
     @classmethod
-    async def get_quota(cls, api_key: Optional[str] = None) -> dict:
+    async def get_quota(cls, api_key: Optional[str] = None, **kwargs: Any) -> dict[str, Any]:
         status = await cls.get_auth_status()
         return {
             "logged_in": status.get("loggedIn", False),
@@ -275,7 +279,7 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
         }
 
     @staticmethod
-    def _user_message(messages: Messages, media: MediaListType) -> dict:
+    def _user_message(messages: Messages, media: MediaListType) -> dict[str, Any]:
         chat = _history(messages)
         text = format_prompt(chat) if chat else ""
         content = []
@@ -300,12 +304,12 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
         cls,
         model: str,
         messages: Messages,
-        media: MediaListType = None,
+        media: Optional[MediaListType] = None,
         reasoning_effort: Optional[str] = None,
-        tools: Optional[list] = None,
-        tool_choice=None,
+        tools: Optional[list[Any]] = None,
+        tool_choice: Any = None,
         timeout: int = 600,
-        **kwargs,
+        **kwargs: Any,
     ) -> AsyncResult:
         cli = get_cli_path()
         if not cli:
@@ -315,7 +319,7 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
             )
         model = cls.get_model(model) if model else cls.default_model
         system = get_system_prompt(messages) or DEFAULT_SYSTEM_PROMPT
-        tool_server = ToolServer(tools if tool_choice != "none" else [])
+        tool_server = ToolServer((tools or []) if tool_choice != "none" else [])
         if tool_server.tools:
             system += _tool_choice_prompt(tool_choice)
         args = [
@@ -333,7 +337,7 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
         ]
         if reasoning_effort in ("low", "medium", "high", "xhigh", "max"):
             args += ["--effort", reasoning_effort]
-        request = json.dumps(cls._user_message(messages, media)) + "\n"
+        request = json.dumps(cls._user_message(messages, media or [])) + "\n"
 
         if not tool_server.tools:
             async for chunk in cls._run(args, request, timeout):
@@ -348,7 +352,7 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
                 yield chunk
 
     @classmethod
-    async def _run(cls, args: list, request: str, timeout: int) -> AsyncResult:
+    async def _run(cls, args: list[Any], request: str, timeout: int) -> AsyncResult:
         with tempfile.TemporaryDirectory(prefix="g4f-claude-") as workdir:
             proc = await asyncio.create_subprocess_exec(
                 *args,
@@ -359,10 +363,13 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
                 env=_cli_env(),
                 limit=64 * 1024 * 1024,
             )
+            stdin = proc.stdin
+            if stdin is None:
+                raise RuntimeError("Claude Code CLI stdin is not available")
             try:
-                proc.stdin.write(request.encode())
-                await proc.stdin.drain()
-                proc.stdin.close()
+                stdin.write(request.encode())
+                await stdin.drain()
+                stdin.close()
                 async for chunk in cls._read_events(proc, timeout):
                     yield chunk
             finally:
@@ -372,12 +379,16 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
 
     @classmethod
     async def _read_events(cls, proc: asyncio.subprocess.Process, timeout: int) -> AsyncResult:
+        stdout = proc.stdout
+        stderr_pipe = proc.stderr
+        if stdout is None or stderr_pipe is None:
+            raise RuntimeError("Claude Code CLI pipes are not available")
         streamed = False
-        result = None
-        tool_calls = []    # client tool calls of the current message
-        tool_inputs = {}   # content block index -> streamed JSON input
+        result: Optional[dict[str, Any]] = None
+        tool_calls: list[tuple[Any, dict[str, Any]]] = []    # client tool calls of the current message
+        tool_inputs: dict[Any, list[str]] = {}   # content block index -> streamed JSON input
         while True:
-            line = await asyncio.wait_for(proc.stdout.readline(), timeout)
+            line = await asyncio.wait_for(stdout.readline(), timeout)
             if not line:
                 break
             try:
@@ -438,23 +449,27 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
         await proc.wait()
 
         if result is None:
-            stderr = (await proc.stderr.read()).decode(errors="replace").strip()
+            stderr = (await stderr_pipe.read()).decode(errors="replace").strip()
             cls._raise(stderr or f"Claude Code CLI exited with code {proc.returncode}")
+        assert result is not None
         if result.get("is_error") or result.get("subtype", "success") != "success":
             cls._raise(str(result.get("result") or result.get("errors") or result.get("subtype")))
         usage = result.get("usage")
-        if usage:
+        if isinstance(usage, dict):
             # The CLI's prompt is cached, so most input tokens are cache reads/writes.
-            usage = {k: v for k, v in usage.items() if k in ("input_tokens", "output_tokens", "output_tokens_details")}
-            usage["input_tokens"] = sum(
-                result["usage"].get(k) or 0
+            usage_data: dict[str, Any] = {
+                k: v for k, v in usage.items()
+                if k in ("input_tokens", "output_tokens", "output_tokens_details")
+            }
+            usage_data["input_tokens"] = sum(
+                int(usage.get(k) or 0)
                 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
             )
-            yield Usage(**usage)
-        yield FinishReason(STOP_REASONS.get(result.get("stop_reason"), "stop"))
+            yield Usage(**usage_data)
+        yield FinishReason(STOP_REASONS.get(result.get("stop_reason") or "", "stop"))
 
     @staticmethod
-    def _tool_call(block: dict, arguments: str) -> dict:
+    def _tool_call(block: dict[str, Any], arguments: str) -> dict[str, Any]:
         return {
             "id": block.get("id"),
             "type": "function",
@@ -465,7 +480,7 @@ class ClaudePlan(AsyncGeneratorProvider, ProviderModelMixin):
         }
 
     @classmethod
-    def _raise(cls, message: str):
+    def _raise(cls, message: str) -> NoReturn:
         lowered = message.lower()
         if "login" in lowered or "log in" in lowered or "authenticat" in lowered or "oauth" in lowered:
             raise MissingAuthError(f"Claude Code is not signed in: run 'claude auth login'. ({message})")

@@ -15,6 +15,7 @@ runtime function depending on the CLI arguments.
 import argparse
 import os
 import sys
+from typing import Any
 from argparse import ArgumentParser
 
 from ..config import DEFAULT_PORT, DEFAULT_TIMEOUT, DEFAULT_STREAM_TIMEOUT
@@ -214,7 +215,7 @@ def get_api_parser(exit_on_error: bool = True) -> ArgumentParser:
 # --------------------------------------------------------------
 #  API RUNNER
 # --------------------------------------------------------------
-def run_api_args(args):
+def run_api_args(args: argparse.Namespace) -> None:
     """
     Runs the API server using the parsed CLI arguments.
     """
@@ -351,7 +352,7 @@ def get_mcp_parser(exit_on_error: bool = True) -> ArgumentParser:
     return mcp_parser
 
 
-def run_mcp_args(args):
+def run_mcp_args(args: argparse.Namespace) -> None:
     """
     Runs the MCP server with the chosen transport method.
     """
@@ -429,7 +430,7 @@ def get_tray_parser(exit_on_error: bool = True) -> ArgumentParser:
     return tray_parser
 
 
-def run_tray_args(args):
+def run_tray_args(args: argparse.Namespace) -> None:
     """
     Launches the system tray icon using the parsed CLI arguments.
     Falls back to API server if system tray or display is unavailable (e.g. headless Docker).
@@ -510,7 +511,7 @@ def get_pa_parser(exit_on_error: bool = True) -> ArgumentParser:
     return pa_parser
 
 
-def run_pa_args(args):
+def run_pa_args(args: argparse.Namespace) -> None:
     """
     Runs the PA provider management action.
     """
@@ -543,7 +544,7 @@ def run_pa_args(args):
 # --------------------------------------------------------------
 #  MAIN ENTRYPOINT
 # --------------------------------------------------------------
-def main():
+def main() -> None:
     """
     Main entry function exposed via CLI (e.g. g4f).
     Handles selecting: api / gui / client / mcp
@@ -580,7 +581,7 @@ def main():
     mode_parser.add_argument(
         "mode",
         nargs="?",
-        choices=["api", "gui", "client", "mcp", "auth", "dev", "systray", "tray", "pa", "harness", "test", "version"],
+        choices=["api", "gui", "client", "mcp", "auth", "dev", "systray", "tray", "pa", "harness", "test", "version", "cmd"],
         default="api",
         help="Mode to run g4f in (default: api).",
     )
@@ -641,6 +642,10 @@ def main():
         elif mode == "pa":
             parser = get_pa_parser()
             parser.parse_args(remaining)
+        elif mode == "cmd":
+            from .cmd import get_cmd_parser, run_cmd_args
+
+            sys.exit(run_cmd_args(get_cmd_parser().parse_args(remaining)))
         elif mode == "harness":
             from ..harness import parse_harness_args, run_harness_args
 
@@ -649,8 +654,8 @@ def main():
             from .. import debug; debug.logging = True
             from ..cookies import read_cookie_files; read_cookie_files()
             from ..Provider import ProviderLoader
-            async def run():
-                provider = ProviderLoader.from_name(remaining[0])
+            async def run() -> None:
+                provider: Any = ProviderLoader.from_name(remaining[0])
                 async for chunk in provider.create_async_generator(
                     "", [{"role": "user", "content": "Hello"}]
                 ):
@@ -678,9 +683,9 @@ def main():
         )
 
 
-def generate_autocomplete():
+def generate_autocomplete() -> None:
     # Top-level commands and their subcommands/options
-    commands = ["api", "gui", "client", "mcp", "auth", "pa", "harness", "version"]
+    commands = ["api", "gui", "client", "mcp", "auth", "pa", "harness", "version", "cmd"]
     auth_providers = ["gemini-cli", "antigravity", "qwencode", "github-copilot"]
     auth_subcommands = ["status", "login"]
     # Options for each command
@@ -752,7 +757,7 @@ complete -F _g4f_completions g4f
     )
 
 
-def handle_auth(provider, action, remaining):
+def handle_auth(provider: str, action: str, remaining: list[str]) -> None:
     if provider == "gemini-cli":
         from ..Provider.needs_auth.GeminiCLI import cli_main as gemini_cli_main
 

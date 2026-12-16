@@ -54,9 +54,18 @@ if (g4fHasReleaseKey && g4fKeystorePassword == null) {
     logger.warn("G4F_KEYSTORE is set but G4F_KEYSTORE_PASSWORD is empty; signing will fail")
 }
 
+// -Pg4fContainer=false builds the APK without the Debian container: no
+// container assets (overlay, g4f-go, curl, scripts); the app opens the
+// classic chat directly and updates to the matching -no-container APK.
+def withContainer = (project.findProperty("g4fContainer") ?: "true").toString() != "false"
+
 android {
     namespace 'dev.g4f.android'
     compileSdk 34
+
+    buildFeatures {
+        buildConfig true
+    }
 
     defaultConfig {
         applicationId "dev.g4f.android"
@@ -64,10 +73,16 @@ android {
         targetSdk 34
         versionCode g4fVersionCode
         versionName g4fVersionName
+        buildConfigField "boolean", "WITH_CONTAINER", withContainer.toString()
+        // Release asset name suffix: g4f-<tag><suffix>.apk
+        buildConfigField "String", "APK_SUFFIX", withContainer ? '""' : '"-no-container"'
 
         ndk {
-            // Chaquopy and the container catalog both support these ABIs.
-            abiFilters 'arm64-v8a', 'x86_64'
+            // Chaquopy supports all three. armeabi-v7a (32-bit phones such as
+            // Android Go devices) runs the app, its g4f server and cake baking;
+            // the container catalog has no 32-bit rootfs, so the container is
+            // unavailable there.
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
         }
         externalNativeBuild {
             cmake {
@@ -85,12 +100,15 @@ android {
 
     chaquopy {
         defaultConfig {
-            version "3.12"
+            // 3.11: Chaquopy ships armeabi-v7a (32-bit) only up to Python 3.11,
+            // and one APK serves every ABI. Gradle needs a matching host
+            // python3.11 on PATH (CI: setup-python 3.11).
+            version "3.11"
             pip {
                 install "requests"
                 install "aiohttp"
-                // Chaquopy provides Android wheels for this version on both bundled ABIs.
-                install "brotli==1.1.0"
+                // The only Brotli with Chaquopy wheels for Python 3.11 on all bundled ABIs.
+                install "brotli==1.0.7"
                 install "pycryptodome"
                 install "nest-asyncio2"
                 install "flask"
@@ -139,6 +157,12 @@ android {
             excludes += ['META-INF/DEPENDENCIES']
         }
     }
+}
+
+if (!withContainer) {
+    // Default pattern plus the container asset tree.
+    android.androidResources.ignoreAssetsPattern =
+            "<dir>container:!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~"
 }
 
 // One APK asset tree cannot hold both architectures; default to arm64-v8a.
@@ -266,8 +290,29 @@ task prepareProotLibs(type: Exec) {
     outputs.dir("src/main/jniLibs")
 }
 
+// On-device models: llama.cpp's llama-server, cross-compiled per ABI into
+// jniLibs as libllama-server.so (LocalLlm.java starts it on a Unix socket).
+// Cached in build/llama per pinned commit; -Pg4fLlama=false skips it.
+def withLlama = (project.findProperty("g4fLlama") ?: "true").toString() != "false"
+task prepareLlamaServer(type: Exec) {
+    mustRunAfter 'copyG4fAssets', 'prepareProotLibs'
+    onlyIf { withLlama }
+    // The NDK location is only known once AGP resolved it: read it when
+    // the task runs, not while the project is configured.
+    doFirst {
+        def abis = android.defaultConfig.ndk.abiFilters.collectMany { ['--abi', it] }
+        def ndk = System.getenv("ANDROID_NDK_HOME")
+        if (!ndk) ndk = android.ndkDirectory.absolutePath
+        commandLine(['python3', "${rootDir}/prepare_llama.py",
+                '--ndk', ndk,
+                '--cmake-bin', "${android.sdkDirectory}/cmake/3.22.1/bin"] + abis)
+    }
+    inputs.file("${rootDir}/prepare_llama.py")
+    outputs.files(android.defaultConfig.ndk.abiFilters.collect { "src/main/jniLibs/${it}/libllama-server.so" })
+}
+
 preBuild.dependsOn copyG4fAssets, copyContainerBinAssets, copyNovncAssets,
-        prepareProotLibs, prepareCaBundle
+        prepareProotLibs, prepareCaBundle, prepareLlamaServer
 
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'

@@ -8,10 +8,10 @@ so streaming, tool use and interleaved thinking keep working end to end.
 
 | Harness | id | API used | How it is wired |
 |---------|----|----------|-----------------|
-| Claude Code | `claude-code` | Anthropic Messages | `ANTHROPIC_BASE_URL`, `ANTHROPIC_DEFAULT_*_MODEL` |
+| Claude Code | `claude` (alias `claude-code`) | Anthropic Messages | `ANTHROPIC_BASE_URL`, `ANTHROPIC_DEFAULT_*_MODEL` |
 | Codex | `codex` | OpenAI Responses | `-c model_providers.g4f={... wire_api="responses"}` / `~/.codex/config.toml` |
 | Pi | `pi` | OpenAI Chat Completions | `~/.pi/agent/models.json` |
-| OpenCode | `opencode` | OpenAI Chat Completions | `OPENCODE_CONFIG_CONTENT` / `opencode.json` |
+| OpenCode | `opencode` | OpenAI Chat Completions | `OPENCODE_CONFIG_CONTENT` / `opencode.json`, tools from the g4f MCP server |
 | Cline | `cline` | OpenAI Chat Completions | "OpenAI Compatible" provider settings |
 | Hermes | `hermes` | OpenAI Chat Completions | `~/.hermes/config.yaml`, `OPENAI_BASE_URL` |
 | DeepSeek Harness | `deepseek` | OpenAI Chat Completions | `DEEPSEEK_BASE_URL`, `OPENAI_BASE_URL` |
@@ -31,10 +31,10 @@ g4f api --port 1337
 g4f harness list
 
 # 3. Print the setup for a harness (env vars, command, config files)
-g4f harness codex --model GeminiCLI:gemini-2.5-pro
+g4f harness codex --model GeminiCLI:gemini-3-pro-preview
 
 # 4. ...or launch it directly with everything wired up
-g4f harness claude-code --opus Pollinations:openai --haiku Ollama:qwen3 --run
+g4f harness claude --opus Pollinations:openai --haiku Ollama:qwen3 --run
 g4f harness aider --model Ollama:qwen3-coder --run -- --no-auto-commits
 ```
 
@@ -47,10 +47,35 @@ Options:
 | `--provider / -p` | Pin every request to one provider (uses `/api/{provider}/...`) |
 | `--fable/--opus/--sonnet/--haiku` | Claude Code tier routes |
 | `--api-key` | g4f server key (`$G4F_API_KEY`) |
+| `--tools g4f\|sandbox\|native` | OpenCode: where the agent's tools come from (see below; `$G4F_HARNESS_TOOLS`) |
 | `--print` (default), `--json`, `--run` | Print setup, print JSON plan, or launch |
 | `--write-config` | Write the harness config files (existing files are backed up to `*.bak`) |
 | `--shell powershell` | Print `$env:` assignments instead of `export` |
 | `-- ARGS` | Everything after `--` is passed to the harness |
+
+## OpenCode: tools from the g4f MCP server
+
+`g4f harness opencode` replaces OpenCode's built-in tools with the g4f MCP
+server's (`g4f_*` tools: `file_read`, `file_write`, `replace_string_in_file`,
+`apply_patch`, `file_search_glob`, `grep_search`, `file_list`,
+`fetch_webpage`, `web_search`, plus search, browser, image and Python tools).
+
+| `--tools` | MCP server | Shell |
+|-----------|------------|-------|
+| `g4f` (default) | `g4f mcp` over stdio, working in the directory OpenCode was opened in (`G4F_DIR={env:PWD}`) | OpenCode's own on a normal host; g4f `shell_execute` when the MCP server detects a sandbox (container, or `G4F_SANDBOX=1`) |
+| `sandbox` | The server's `/mcp` (`--server`), e.g. the sandbox container: tools run there, in its workspace | g4f `shell_execute` when that server offers it (`GET /mcp`), else OpenCode's own |
+| `native` | none | OpenCode's own tools, unchanged |
+
+OpenCode 2 gets the server under `mcp.servers` with `codemode: false` (the
+tools are called directly) and `permissions` rules that deny the replaced
+built-ins (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `list`,
+`webfetch`, `websearch`, and `shell` when replaced). OpenCode 1 gets the flat
+`mcp` map and a `tools` on/off map instead; the installed version is detected
+with `opencode --version`.
+
+Inside the sandbox, `sandbox-cli opencode` sets the same configuration up
+(`G4F_OPENCODE_TOOLS=native` keeps OpenCode's own tools). Permission rules of
+your own in `OPENCODE_CONFIG_CONTENT` are kept after these and still win.
 
 ## Choosing models and providers
 
@@ -60,7 +85,7 @@ Any model name a harness sends is resolved in this order:
 2. **Claude Code tiers** – names containing `fable`, `opus`, `sonnet` or `haiku`
    use `G4F_CLAUDE_<TIER>_MODEL` (+ optional `G4F_CLAUDE_<TIER>_PROVIDER`) or
    the `claude_code:` section of `config.yaml`.
-3. **`Provider:model`** – e.g. `Pollinations:openai`, `GeminiCLI:gemini-2.5-pro`.
+3. **`Provider:model`** – e.g. `Pollinations:openai`, `GeminiCLI:gemini-3-pro-preview`.
    The prefix is only treated as a provider when it is a known g4f provider,
    so model ids such as `llama3:8b` pass through unchanged.
 4. Anything else is routed by g4f's normal model resolution (`config.yaml`
@@ -76,7 +101,7 @@ Client side (what Claude Code requests):
 ```bash
 export ANTHROPIC_BASE_URL=http://localhost:1337
 export ANTHROPIC_AUTH_TOKEN=g4f
-export ANTHROPIC_DEFAULT_OPUS_MODEL=GeminiCLI:gemini-2.5-pro
+export ANTHROPIC_DEFAULT_OPUS_MODEL=GeminiCLI:gemini-3-pro-preview
 export ANTHROPIC_DEFAULT_SONNET_MODEL=Pollinations:openai
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=Ollama:qwen3
 claude
@@ -87,7 +112,7 @@ Server side (Claude Code keeps sending its own model names):
 ```yaml
 # ~/.config/g4f/cookies/config.yaml
 claude_code:
-  fable:  "GeminiCLI:gemini-2.5-pro"
+  fable:  "GeminiCLI:gemini-3-pro-preview"
   opus:   { provider: "Antigravity", model: "claude-opus-4-5" }
   sonnet: "Pollinations:openai"
   haiku:  "my-fast-route"           # a route defined under models:
@@ -96,7 +121,7 @@ model_aliases:
   gpt-5-codex: "Ollama:qwen3-coder"
 ```
 
-or with environment variables: `G4F_CLAUDE_OPUS_MODEL=gemini-2.5-pro G4F_CLAUDE_OPUS_PROVIDER=GeminiCLI`.
+or with environment variables: `G4F_CLAUDE_OPUS_MODEL=gemini-3-pro-preview G4F_CLAUDE_OPUS_PROVIDER=GeminiCLI`.
 Inspect the effective routes at `GET /v1/harness/routes`.
 
 ## Use The API Directly
@@ -124,7 +149,7 @@ are forwarded to the provider as its API key.
 ```bash
 curl -N http://localhost:1337/v1/messages \\
   -H 'content-type: application/json' \\
-  -d '{"model": "GeminiCLI:gemini-2.5-pro", "max_tokens": 1024, "stream": true,
+  -d '{"model": "GeminiCLI:gemini-3-pro-preview", "max_tokens": 1024, "stream": true,
        "thinking": {"type": "enabled", "budget_tokens": 4000},
        "tools": [{"name": "get_weather", "input_schema": {"type": "object",
                   "properties": {"city": {"type": "string"}}}}],
