@@ -23,6 +23,7 @@ from .test_registry import *
 from .test_duckduckgo_solver import *
 from .test_chatgpt import *
 from .test_openai_token_images import *
+from .test_openaichat_system_truncation import *
 # from .test_qwen_stream import *
 from .test_qwen_auth import *
 from .test_qwen_guest import *
@@ -32,6 +33,7 @@ from .test_deepseek_upload import *
 from .test_deepseek_explicit_auth import *
 from .test_auth_retry import *
 from .test_api_route import *
+from .test_issue_3547_providers import *
 from .test_models_cache import *
 from .test_find_stop import *
 from .test_retry_after import *
@@ -45,6 +47,10 @@ from .test_cli_cmd import *
 from .test_harness_opencode import *
 try:
     from .test_api_auth import *
+except ImportError:
+    pass
+try:
+    from .test_api_error_shape import *
 except ImportError:
     pass
 try:
@@ -96,6 +102,7 @@ from .test_antigravity_tools import *
 from .test_cdp_parallel import *
 from .test_cdp_webview_container import *
 from .test_client_factory import *
+from .test_lazy_imports import *
 from .test_desktop_install import *
 from .test_discord_bot import *
 from .test_files import *
