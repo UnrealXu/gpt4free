@@ -86,6 +86,7 @@ from .test_locals_provider import *
 from .test_authed_provider import *
 from .test_provider_fixes import *
 from .test_provider_models_refresh import *
+from .test_dead_model_aliases import *
 from .test_strict_api import *
 from .test_strict_browsing import *
 from .test_strict_core import *
@@ -128,6 +129,7 @@ from .test_sandbox_menu import *
 from .test_sandbox_settings import *
 from .test_tool_loop_detection import *
 from .test_tool_support_enhanced import *
+from .test_cache_control_models_refresh import *
 try:
     from .test_api_quota import *
 except ImportError:
