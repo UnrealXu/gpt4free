@@ -66,6 +66,7 @@ default-on feature. The tables note which is which.
 | `G4F_TRACE_BUFFER` | Maximum number of trace spans kept in the in-process ring buffer exposed via `/health/traces`, clamped to `10`-`10000`; invalid values fall back to the default | `500` | `g4f/observability.py` |
 | `G4F_DISABLE_HEALTH_SCORING` | `1`/`true`: disable provider health scoring (providers keep the neutral score and are not reordered by health) | off | `g4f/providers/provider_health.py` |
 | `G4F_HEALTH_ALPHA` | EWMA smoothing factor for provider health scores, clamped to `0.01`-`1.0`; invalid values fall back to the default | `0.3` | `g4f/providers/provider_health.py` |
+| `G4F_HEALTH_HALF_LIFE` | Seconds after which a bad provider health score is halfway back to neutral, so the provider is tried again; `0` turns this off | `1800` | `g4f/providers/provider_health.py` |
 | `G4F_RETRY_FAILED_REQUESTS` | `1`/`true`/`yes`: turn **off** the fail-fast memory of recently failed identical requests (Retry-After handling) | memory on | `g4f/providers/retry_after.py` |
 | `G4F_TOOL_EMULATION` | `1`/`true`/`yes`: emulate tool calls in text for providers without native tools | off | `g4f/tools/run_tools.py` |
 | `G4F_HEADROOM` | `0`/`false`/`no`/`off` disables the optional Headroom prompt compression (when the package is installed) | on if installed | `g4f/tools/headroom.py` |
@@ -262,6 +263,7 @@ time by the domain router (see sandbox section).
 | `G4F_DESKTOP_APP` | App the sandbox entrypoint opens on the desktop at startup | — | `bin/sandbox-entrypoint.sh` |
 | `G4F_WALLPAPER` | `0` skips setting the desktop wallpaper | `1` | `bin/sandbox-entrypoint.sh` |
 | `G4F_DESKTOP_PACKAGES` | Packages `bin/install-desktop.sh` installs | built-in list | `bin/install-desktop.sh` |
+| `G4F_DESKTOP_BINARIES` | Executables that must exist after the desktop install (space-separated) | built-in desktop list | `bin/install-desktop.sh`, `projects/android/app/src/main/assets/container/scripts/provision-desktop.sh` |
 | `G4F_DESKTOP_REPAIR` | `1` repairs an existing desktop install | `0` | `bin/install-desktop.sh` |
 | `G4F_DESKTOP_NOVNC_ASSETS` | Directory with noVNC assets for the desktop install | — | `bin/install-desktop.sh` |
 | `G4F_DESKTOP_UPDATE_ATTEMPTS` | apt update attempts during desktop install | `3` | `bin/install-desktop.sh` |
