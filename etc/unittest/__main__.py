@@ -92,13 +92,18 @@ try:
 except ImportError:
     pass
 try:
+    from .test_litellm_proxy import *
+except ImportError:
+    pass
+try:
     from .test_sandbox_apps import *
 except ImportError:
     pass
 from .test_provider_routing import *
 from .test_provider_health import *
-from .test_observability import *
 from .test_sandbox_executor import *
+from .test_boxlite_backend import *
+from .test_observability import *
 try:
     from .test_harness_protocols import *
 except ImportError:
@@ -219,6 +224,8 @@ except ImportError:
 # those optional dependencies are absent (minimum-requirements job).
 from .test_ci_collection import *
 from .test_media_provider import *
+from .test_cli_tool import *
+from .test_markitdown_lite import *
 from .test_conversation_export import *
 from .test_prompt_templates import *
 from .test_doctor import *

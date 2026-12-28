@@ -53,6 +53,8 @@ default-on feature. The tables note which is which.
 | `G4F_HAR_LOG_DIR` | Directory for HAR request logs (debug mode) | `<cache>/request_logs` | `g4f/api/__init__.py` |
 | `G4F_HAR_LOG_MIN_STATUS` | Minimum response status saved as HAR; overrides the debug default | `400`, or `0` (all) in debug mode | `g4f/api/__init__.py` |
 | `G4F_STORE_REQUESTS` | `1`/`true`/`yes`/`on`: store every finished request+response as JSONL under `<cookies>/.requests/` (credentials are never written) | off | `g4f/tools/request_store.py` |
+| `G4F_LITELLM` | Mount the LiteLLM proxy (`g4f[litellm]`) on the API port, at `/litellm` and `/v1`; `0`/`false`/`no`/`off` keeps it off even when a config file exists | on if a config file is set or found, else off | `g4f/api/litellm_proxy.py` |
+| `G4F_LITELLM_CONFIG` | Path of the LiteLLM proxy YAML config; checked before `LITELLM_CONFIG` | `<config dir>/litellm.yaml` if it exists | `g4f/api/litellm_proxy.py` |
 | `G4F_MODEL_ALIASES` | JSON object mapping incoming model names to `model`, `Provider:model` or `{"provider": …, "model": …}` | — | `g4f/api/model_routing.py` |
 | `G4F_CLAUDE_FABLE_MODEL`, `G4F_CLAUDE_OPUS_MODEL`, `G4F_CLAUDE_SONNET_MODEL`, `G4F_CLAUDE_HAIKU_MODEL` | Model a Claude-Code tier name (fable/opus/sonnet/haiku) is routed to | — (config.yaml `claude_code:`) | `g4f/api/model_routing.py` |
 | `G4F_CLAUDE_FABLE_PROVIDER`, `G4F_CLAUDE_OPUS_PROVIDER`, `G4F_CLAUDE_SONNET_PROVIDER`, `G4F_CLAUDE_HAIKU_PROVIDER` | Provider for the matching tier model above | — | `g4f/api/model_routing.py` |
@@ -112,6 +114,9 @@ default-on feature. The tables note which is which.
 | `G4F_SANDBOX` | `1`/`0` (also `true`/`yes`/`on`, `false`/`no`/`off`): force the sandbox/container detection result | auto-detected | `g4f/mcp/sandbox.py` |
 | `G4F_MCP_SAFE_MODE` | Force MCP safe mode on/off with the same boolean values; `1` also disables `shell_execute` | on (everywhere; container detection never disables it) | `g4f/mcp/sandbox.py` |
 | `G4F_MCP_SHELL` | Explicit opt-in to the MCP `shell_execute` tool (`1` registers it; container detection alone never does). Over HTTP, privileged exec/write tools also require a valid `G4F_API_KEY` or a loopback connection — set `G4F_API_KEY` before exposing the server on a network | off | `g4f/mcp/sandbox.py`, `g4f/mcp/server.py` |
+| `G4F_SANDBOX_BACKEND` | Shell sandbox backend: `boxlite` runs `shell_execute` in a BoxLite micro-VM (optional `g4f[boxlite]` extra, KVM/Hypervisor.framework, workspace mounted at `/workspace`); any other value — including the Rust launcher's container-engine names — or any BoxLite failure falls back to the local hardened subprocess executor (`backend_fallback` in the result) | local executor | `g4f/mcp/sandbox.py`, Rust launcher |
+| `G4F_BOXLITE_IMAGE` | OCI image for the BoxLite sandbox box | `python:slim` | `g4f/mcp/sandbox.py` |
+| `BOXLITE_TELEMETRY` | BoxLite usage reporting; g4f defaults it to `off` before importing `boxlite` unless already set | `off` (set by g4f) | `g4f/mcp/sandbox.py` |
 | `G4F_MCP_BROWSER_IDLE_TIMEOUT` | Seconds the MCP browser tools keep their shared CDP tab open (`0` disables auto-close; invalid/negative/`nan`/`inf` fall back to the default) | `300` | `g4f/mcp/tools.py` |
 | `G4F_MOBILE_MCP` | `1`/`true`/`yes`/`on`: bridge the Android app's native MobileActions MCP server (set by the app) | off | `g4f/mcp/mobile.py`, `g4f/gui/server/mobile_bootstrap.py` |
 | `G4F_MOBILE_MCP_URL` | Endpoint of that native MCP server | `http://127.0.0.1:1338/mcp` | `g4f/mcp/mobile.py`, `g4f/gui/server/mobile_bootstrap.py` |
@@ -131,7 +136,6 @@ default-on feature. The tables note which is which.
 | `G4F_AGENT_ACTIVITY_WINDOW` | Seconds a background session may stay quiet before consumers stop waiting | `300` | `g4f/Provider/free/AgentTools.py` |
 | `G4F_AGENT_ORIGIN` | Origin string recorded on background agent sessions | — | `g4f/Provider/free/AgentTools.py` |
 | `G4F_SERVER` | g4f server URL for `g4f harness` | `http://localhost:1337` | `g4f/harness.py` |
-| `G4F_HARNESS_TOOLS` | Default `--tools` mode for `g4f harness` (`g4f`, `sandbox` or `native`) | `g4f` | `g4f/harness.py` |
 
 Sandbox detection also treats the *presence* of `container`,
 `KUBERNETES_SERVICE_HOST`, `SNAP`, `SNAP_NAME` or `FLATPAK_ID` as a sandbox
@@ -319,7 +323,6 @@ Settings file, which wins over the shared `G4F_MODEL`/`G4F_PROVIDER`/
 | `G4F_SANDBOX_MITM_DIR` | mitmproxy CA/state directory for the sandbox proxy | `~/.config/g4f-sandbox/mitmproxy` | `bin/sandbox-cli` |
 | `G4F_SANDBOX_SETTINGS_BIN` | Path of the `sandbox-settings` editor script | next to `sandbox-cli`, else `PATH` | `bin/sandbox-cli` |
 | `G4F_API_BASE_URL` | g4f API base URL (with `/v1`) the launchers point tools at | detected `http://127.0.0.1:{8080,9090}/v1`, else `http://127.0.0.1:8080/v1` | `bin/sandbox-cli`, `bin/sandbox-settings` |
-| `G4F_OPENCODE_TOOLS` | OpenCode tool mode: `g4f` (server MCP), `sandbox` (server `/mcp`) or `native` (OpenCode's own tools) | `g4f` | `bin/sandbox-cli` |
 | `G4F_BIN_DIR` | Directory whose commands make up the container command inventory | `/g4f-bin` | `bin/sandbox-cli` |
 | `G4F_DOCS_DIR` | Cache directory of the `sandbox-docs` page renderer | `~/.cache/g4f-docs` | `bin/sandbox-docs` |
 | `G4F_DOCS_TTL` | Seconds before a cached docs page is fetched again (`0` always refreshes) | `86400` | `bin/sandbox-docs` |
@@ -369,6 +372,9 @@ and `G4F_MEDIA_PROVIDER` are documented above.
 
 | Variable | Purpose | Default | Read in |
 | --- | --- | --- | --- |
+| `G4F_SPEECH_ENGINE` | Speech recognition for audio files and videos: `whisper` (local, needs `faster-whisper`), `google` (sends the audio to Google) or `none` | `whisper` if installed, else `google` | `g4f/tools/markitdown/speech.py` |
+| `G4F_WHISPER_MODEL` | Model for `faster-whisper` | `base` | `g4f/tools/markitdown/speech.py` |
+| `GOOGLE_SPEECH_API_KEY` | Own key for the Google speech service | public Chromium key | `g4f/tools/markitdown/speech.py` |
 | `ANONDROP_URL` | AnonDrop base URL | `https://anondrop.io` | `tools/anondrop.py` |
 | `ANONDROP_KEY` | AnonDrop account key (explicit argument wins, then this, then the key file) | key file | `tools/anondrop.py` |
 | `ANONDROP_KEY_FILE` | Path of the stored AnonDrop account key | `$XDG_CONFIG_HOME/anondrop/key` or `~/.config/anondrop/key` | `tools/anondrop.py` |
@@ -378,7 +384,7 @@ and `G4F_MEDIA_PROVIDER` are documented above.
 | `G4F_BRIDGE_BENCH` | Any value: enables the bridge worker's `bench_stream` op | off | `rust/crates/g4f-bridge/python/g4f_bridge_worker.py` |
 | `G4F_TEST_WORKERS` | pytest-xdist worker count for the unit-test runner | `auto` | `etc/unittest/run.py` |
 | `G4F_LIVE` | Any value: enables the live update script (git fetch/reset/pull) | off (exits) | `etc/tool/update.py` |
-| `EDITOR` | Editor for the commit helper | `vim` | `etc/tool/commit.py` |
+| `EDITOR` | Editor for the commit helper | `vim` | `tools/commit.py` |
 | `GITHUB_REPOSITORY` | Repository for the copilot helper | — | `etc/tool/copilot.py` |
 | `FOFA_TOKEN` | FOFA API token for the Ollama-parser tool | — | `etc/tool/fofa_ollama_parser.py` |
 | `DEEPSEEK_API_KEY` | Key for the manual DeepSeek tools test script (also matches the dynamic `<PROVIDER>_API_KEY` pattern) | — | `etc/testing/test_deepseek_tools_simple.py` |
