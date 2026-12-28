@@ -39,6 +39,7 @@ from .test_deepseek_explicit_auth import *
 from .test_auth_retry import *
 from .test_api_route import *
 from .test_client_disconnect import *
+from .test_ainestra_cloud import *
 from .test_issue_3547_providers import *
 from .test_muse_provider import *
 from .test_models_cache import *
@@ -54,6 +55,7 @@ from .test_retry_after import *
 from .test_cache_tools_opencode import *
 from .test_browser_lifetime import *
 from .test_provider_login import *
+from .test_login_lock import *
 from .test_explicit_auth_siblings import *
 from .test_github_copilot_responses import *
 from .test_local_llamacpp import *
@@ -120,6 +122,7 @@ from .test_strict_browsing import *
 from .test_strict_core import *
 from .test_strict_gemini import *
 from .test_strict_misc_providers import *
+from .test_provider_loader import *
 from .test_providers_cache import *
 from .test_huggingface_media import *
 
@@ -156,10 +159,6 @@ from .test_sandbox_desktop_controls import *
 from .test_sandbox_images import *
 from .test_sandbox_menu import *
 from .test_sandbox_settings import *
-try:
-    from .test_tool_emulation import *
-except ImportError:
-    pass
 try:
     from .test_tool_loop_detection import *
 except ImportError:

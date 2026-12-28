@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional, TypeVar
+from typing import MutableMapping, Any, AsyncIterator, Awaitable, Callable, Iterable, Optional, TypeVar
 
 from starlette.requests import ClientDisconnect as ClientDisconnect, Request
 
@@ -23,7 +23,7 @@ from ..providers.asyncio import AbortSignal, abort_signal
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
-Message = dict[str, Any]
+Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 
@@ -153,7 +153,10 @@ class AbortableWSGIMiddleware:
         signal = AbortSignal()
         watcher: Optional[asyncio.Future[None]] = None
         send_error: Optional[Exception] = None
-        length = dict(scope.get("headers") or []).get(b"content-length", b"")
+        length: bytes = b""
+        for key, value in scope.get("headers") or []:
+            if key == b"content-length":
+                length = value
         remaining = int(length) if length.isdigit() else None
 
         async def watch() -> None:

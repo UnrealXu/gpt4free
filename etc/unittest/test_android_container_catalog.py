@@ -201,6 +201,98 @@ class AndroidContainerCatalogTests(unittest.TestCase):
         self.assertIn("/releases/download/", desktop["url"])
         self.assertNotIn("/latest/download/", desktop["url"])
 
+    def test_release_builds_and_publishes_the_desktop_overlay(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        prebundle = workflow[workflow.index("  build-android-prebundle:"):
+                             workflow.index("  build-android:")]
+        # Same run as the base overlay: it replaces the dpkg database.
+        for needle in ('--desktop-url "$RELEASE_URL/$DESKTOP_FILE"',
+                       'name: android-desktop-prebundle'):
+            self.assertIn(needle, prebundle)
+        release = workflow[workflow.index("  create-release:"):]
+        self.assertIn("name: android-desktop-prebundle", release)
+        self.assertIn("cp -v ./release/android-desktop/*.tgz ./release/flat/\n", release)
+        # One switch for building, uploading and publishing it.
+        self.assertRegex(workflow, r'\n  DESKTOP_PREBUNDLE: "(true|false)"\n')
+        self.assertEqual(workflow.count("env.DESKTOP_PREBUNDLE == 'true'"), 2)
+        self.assertEqual(workflow.count('"$DESKTOP_PREBUNDLE" = true ]'), 2)
+
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "needs a JDK")
+    def test_symlinks_to_parent_folders_are_extracted(self):
+        """They were all skipped, on x86_64 with them the dynamic loader."""
+        manager = (JAVA / "ContainerManager.java").read_text(encoding="utf-8")
+        start = manager.index("    private static List<String> pathSegments(")
+        functions = manager[start:manager.index("    private static void chmod(", start)]
+        cases = {
+            ("usr/lib64/ld.so", "../lib/x/ld.so"): "../lib/x/ld.so",
+            ("etc/os-release", "../usr/lib/os-release"): "../usr/lib/os-release",
+            ("bin", "usr/bin"): "usr/bin",
+            ("usr/bin/more", "/bin/more"): "../../bin/more",
+            ("a/b", "../../etc/passwd"): "null",
+        }
+        calls = "".join(f'System.out.println(relativeLink("{name}", "{link}"));'
+                        for name, link in cases)
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Links.java"
+            source.write_text("import java.util.*;\nclass Links {\n" + functions
+                              + "public static void main(String[] a) {" + calls + "}}\n",
+                              encoding="utf-8")
+            subprocess.run(["javac", str(source)], check=True, capture_output=True)
+            output = subprocess.run(["java", "-cp", folder, "Links"], check=True,
+                                    capture_output=True, text=True).stdout
+        self.assertEqual(output.split("\n")[:-1], list(cases.values()))
+
+    def test_app_falls_back_to_apt_without_the_desktop_overlay(self):
+        manager = (JAVA / "ContainerManager.java").read_text(encoding="utf-8")
+        download = manager.index("download(catalog.desktopPrebuilt, desktopArchive")
+        self.assertIn("desktopPrebuilt = false;", manager[download:download + 700])
+        catalog = (JAVA / "ContainerCatalog.java").read_text(encoding="utf-8")
+        # Fits only the bundled overlay, and its URL changes every release:
+        # that must not invalidate containers.
+        self.assertIn("(prebuilt == null || g4f.isNull(\"desktop_prebuilt\"))", catalog)
+        self.assertRegex(catalog, r"libandroidShmem,\s+prebuilt, null\);")
+
+    def test_pinning_replaces_a_desktop_overlay_of_another_build(self):
+        import sys
+        sys.path.insert(0, str(ANDROID_PROJECT))
+        try:
+            import prepare_prebuilt
+        finally:
+            sys.path.remove(str(ANDROID_PROJECT))
+        config = self.catalog["g4f"]["prebuilt_build"]
+        asset = {"sha256": "0" * 64, "bytes": 1}
+        desktop = {"url": "https://example.invalid/d.tgz", "sha256": "1" * 64, "bytes": 2}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.json"
+            path.write_text(json.dumps(self.catalog), encoding="utf-8")
+            for value in (desktop, None):
+                prepare_prebuilt.pin_catalog(path, config, asset, "arm64-v8a", value)
+                pinned = json.loads(path.read_text(encoding="utf-8"))["g4f"]
+                self.assertEqual(pinned["desktop_prebuilt"], value)
+                self.assertEqual(pinned["prebuilt"]["sha256"], asset["sha256"])
+
+    def test_chat_accepts_shared_files(self):
+        manifest = (ANDROID_PROJECT / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+        chat = manifest[manifest.index('android:name=".MainActivity"'):]
+        chat = chat[:chat.index("</activity>")]
+        self.assertRegex(chat, r'(?s)action\.SEND"[^<]*/>\s*<action[^>]*SEND_MULTIPLE"'
+                               r'.*?mimeType="\*/\*"')
+        shared = (JAVA.parent / "SharedFiles.java").read_text(encoding="utf-8")
+        # Other apps must not make us upload our own private files, and the
+        # page's change handler would import settings from a shared .json.
+        self.assertIn("SCHEME_CONTENT.equals(uri.getScheme())", shared)
+        self.assertIn('authority.startsWith(context.getPackageName() + ".")', shared)
+        self.assertIn("imports(files[0])", shared)
+
+    def test_container_only_gets_the_download_folder(self):
+        manager = (JAVA / "ContainerManager.java").read_text(encoding="utf-8")
+        self.assertNotIn('argv.add("/sdcard")', manager)
+        self.assertIn("if (!DownloadsAccess.granted(context)", manager)
+        access = (JAVA / "DownloadsAccess.java").read_text(encoding="utf-8")
+        self.assertIn('CONTAINER_PATH = "/sdcard/Download"', access)
+        manifest = (ANDROID_PROJECT / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertIn("android.permission.MANAGE_EXTERNAL_STORAGE", manifest)
+
     def test_novnc_release_is_pinned_and_branded_at_build_time(self):
         novnc = self.catalog["runtime"]["novnc"]
         self.assertRegex(novnc["version"], r"^\d+\.\d+\.\d+$")
@@ -254,7 +346,7 @@ class AndroidContainerCatalogTests(unittest.TestCase):
                                   "sudo git procps nano"],
             "provision-desktop.sh": ["xfce4", "dbus-x11", "procps",
                                      "cp /g4f-scripts/g4f-desktop",
-                                     "G4F_DESKTOP_REPAIR=1",
+                                     'G4F_DESKTOP_REPAIR="${G4F_DESKTOP_REPAIR:-1}"',
                                      "G4F_DESKTOP_NOVNC_ASSETS=/g4f-scripts/novnc",
                                      "/g4f-bin/install-desktop.sh"],
             "g4f-desktop": ["Xvnc :1", "dbus-run-session -- startxfce4",
@@ -308,7 +400,7 @@ class AndroidContainerCatalogTests(unittest.TestCase):
         self.assertTrue(installer.startswith("#!/bin/sh"))
         for needle in ("/g4f-scripts/sandbox-menu", "/usr/share/applications",
                        "/usr/share/desktop-directories",
-                       "Icon=g4f-sandbox-cli", "/g4f-bin/sandbox-*",
+                       "g4f-sandbox-cli.svg", "/g4f-bin/sandbox-*",
                        "patch-xfce-menu.py"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, installer)
@@ -385,29 +477,48 @@ class AndroidContainerCatalogTests(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, service)
         for needle in ("private void confirmInstall(final boolean withDesktop)",
-                       "if (service.isBusy())", "if (service.isReady())",
+                       "if (service.isBusy())", "if (service.hasContainer())",
                        "Reinstall container?",
                        "confirmInstall(desktopCheckBox.isChecked())"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, activity)
 
-    def test_update_invalidates_stale_container(self):
-        # After an app update that bumped catalog assets (e.g. libtalloc),
-        # the old marker still counted as installed, so the stale extracted
-        # libraries were reused and only clear-data recovered. The marker
-        # now holds the catalog fingerprint and reset clears stale state.
+    def test_update_keeps_existing_container(self):
+        # An app update that bumped catalog assets used to report the
+        # container as outdated and ask for Install, which deleted all of the
+        # user's files and tools. The container now stays installed; only the
+        # app's own files next to the rootfs are refreshed.
         catalog = (JAVA / "ContainerCatalog.java").read_text(encoding="utf-8")
         manager = (JAVA / "ContainerManager.java").read_text(encoding="utf-8")
         service = (JAVA / "ContainerService.java").read_text(encoding="utf-8")
         self.assertIn("public final String fingerprint;", catalog)
         self.assertIn("fingerprint(rootfs, proot, libtalloc, libandroidShmem,",
                       catalog)
-        self.assertIn("catalog.fingerprint.equals(readStamp(installedMarker))",
-                      manager)
+        problem = manager.split("public String installProblem() {", 1)[1]
+        problem = problem.split("\n    }\n", 1)[0]
+        self.assertNotIn("ingerprint", problem)
+        self.assertNotIn("outdated after app update", manager)
+
+        update = manager.split("public void updateAppFiles(", 1)[1]
+        update = update.split("private static void moveTree(", 1)[0]
+        for needle in ('copyAssetTree("container/scripts", scripts);',
+                       'copyAssetTree("container/bin", binDir);',
+                       "downloadOnce(catalog.libtalloc, tallocDeb, listener);",
+                       "moveTree(fresh, runtime);"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, update)
+        for forbidden in ("reset()", "deleteRecursively(rootfs)",
+                          "deleteRecursively(scripts)",
+                          "deleteRecursively(runtime)", "extractTarGz("):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, update)
+        # The library stamp decides whether an update must replace them.
+        self.assertIn("runtimeFingerprint = fingerprint(libtalloc, libandroidShmem);",
+                      catalog)
+        self.assertIn("manager.updateAppFiles(this::notifyProgress);", service)
+        self.assertIn("if (updatingAppFiles) return true;", service)
         self.assertIn('writeFile(installedMarker, catalog.fingerprint + "\\n");',
                       manager)
-        self.assertIn("public boolean hasStaleInstall()", manager)
-        self.assertIn("container outdated after app update", manager)
         for needle in ("deleteRecursively(downloads);",
                        "deleteRecursively(scripts);",
                        "deleteRecursively(binDir);",
@@ -982,7 +1093,7 @@ class AndroidContainerCatalogTests(unittest.TestCase):
         prebundle = workflow[workflow.index("  build-android-prebundle:"):
                              workflow.index("  build-android:")]
         for needle in ('runs-on: ubuntu-24.04-arm',
-                       'needs: build-g4f-go',
+                       'needs: [prepare, build-g4f-go]',
                        'uses: docker/setup-buildx-action@',
                        'name: Download g4f-go executables',
                        'name: g4f-go',
@@ -1212,6 +1323,23 @@ if __name__ == "__main__":
 
 
 class DesktopExitTest(unittest.TestCase):
+    def test_desktop_check_follows_links_inside_the_rootfs(self):
+        # Debian: /usr/bin/Xvnc -> /etc/alternatives/Xvnc. File.exists()
+        # looked for that on the phone and always said "Xvnc missing".
+        manager = (JAVA / "ContainerManager.java").read_text(encoding="utf-8")
+        for binary in ("Xvnc", "startxfce4"):
+            self.assertIn(f'existsInRootfs(rootfs, "usr/bin/{binary}")', manager)
+            self.assertNotIn(f'new File(rootfs, "usr/bin/{binary}")', manager)
+        # A failed desktop is reported when "setup" installed it, too.
+        service = (JAVA / "ContainerService.java").read_text(encoding="utf-8")
+        self.assertIn("setupWithDesktop && !manager.isDesktopInstalled()", service)
+        self.assertEqual(service.count("reportDesktopProblem(exitCode);"), 2)
+
+    def test_x86_64_container_gets_x86_64_g4f_go(self):
+        gradle = (REPO / "projects" / "android" / "app" / "build.gradle").read_text(encoding="utf-8")
+        self.assertIn('? "g4f-go/dist/linux-amd64/g4f-go" : "g4f-go/dist/linux-arm64/g4f-go"', gradle)
+        self.assertIn('from("${rootDir}/../../${containerG4fGo}")', gradle)
+
     def test_desktop_setup_exit_zero_without_binaries_is_not_success(self):
         # Device report: "Desktop setup failed (exit 0)". apt exits 0
         # with "already the newest version" when the dpkg database says
@@ -1225,7 +1353,7 @@ class DesktopExitTest(unittest.TestCase):
             self.assertIn(needle, installer)
         provision = (ASSETS / "scripts" / "provision-desktop.sh").read_text(
             encoding="utf-8")
-        self.assertIn("G4F_DESKTOP_BINARIES='Xvnc startxfce4'", provision)
+        self.assertIn("G4F_DESKTOP_BINARIES='Xvnc startxfce4 xfce4-terminal'", provision)
         # Marker is written only after the binary check.
         self.assertLess(provision.index("desktop provisioning incomplete"),
                         provision.index(".provisioned-desktop"))
@@ -1295,7 +1423,7 @@ class DesktopExitTest(unittest.TestCase):
         # real file and recreated the link on top of it as a self-loop;
         # Xvnc died with "libbrotlidec.so.1 ... Error 40" (ELOOP). Only
         # the parent may be canonicalized, and containers extracted by
-        # the old code must be invalidated via the format version.
+        # the old code stay distinguishable via the format version.
         manager = (JAVA / "ContainerManager.java").read_text(encoding="utf-8")
         catalog = (JAVA / "ContainerCatalog.java").read_text(encoding="utf-8")
         self.assertIn("Canonicalize only the parent", manager)

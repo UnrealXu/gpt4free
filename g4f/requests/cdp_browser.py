@@ -345,6 +345,11 @@ class CDPTab:
         # Expose cdp shim for providers that do ``page.send(cdp.network.enable())``
         self.cdp = _CdpShim
 
+    @property
+    def is_alive(self) -> bool:
+        """False once the tab or its browser has been closed."""
+        return self._session.is_alive
+
     # -- core navigation --------------------------------------------------
 
     async def get(self, url: str) -> "CDPTab":
@@ -627,11 +632,13 @@ class CDPBrowser:
     """
 
     def __init__(self, headless: Optional[bool] = None, proxy: Optional[str] = None,
-                 user_data_dir: Optional[str] = None, browser_args: Optional[List[str]] = None) -> None:
+                 user_data_dir: Optional[str] = None, browser_args: Optional[List[str]] = None,
+                 window: Optional[str] = None) -> None:
         self.headless = headless
         self.proxy = proxy
         self.user_data_dir = user_data_dir
         self.browser_args = browser_args
+        self.window = window
         self._tabs: List[CDPTab] = []
         self.cdp = _CdpShim
         self.cookies = _BrowserCookies(self)
@@ -647,7 +654,8 @@ class CDPBrowser:
         Emulates ``browser.get(url)`` from nodriver.
         """
         session = CDPSession(
-            headless=self.headless, proxy=self.proxy, browser_args=self.browser_args
+            headless=self.headless, proxy=self.proxy, browser_args=self.browser_args,
+            window=getattr(self, "window", None),
         )
         await session.start()
         tab = CDPTab(session)

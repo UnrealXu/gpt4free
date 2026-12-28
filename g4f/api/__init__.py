@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from email.utils import formatdate
 import os.path
 import hashlib
@@ -140,6 +140,7 @@ from g4f.providers.any_model_map import (
 )
 from g4f.config import AppConfig as AppConfig
 from .disconnect import AbortableWSGIMiddleware, ClientDisconnect, TaskIterator, run_until_disconnect
+from .local_gateway_proxy import raw_query
 from .model_routing import resolve_model
 from .color_probe import answer_color_probe, probe_completion, probe_stream_chunks
 from g4f.client.factory import AbstractClientFactory
@@ -1474,24 +1475,26 @@ class ConversationStore:
     MAX_ENTRIES = 1000
 
     def __init__(self) -> None:
-        self._entries: OrderedDict[tuple[str, ...], BaseConversation] = OrderedDict()
+        # Insertion order is the LRU order: the first key is the oldest.
+        self._entries: dict[tuple[str, ...], BaseConversation] = {}
 
     @staticmethod
     def key(*parts: Any) -> tuple[str, ...]:
         return tuple(str(part or "") for part in parts)
 
     def get(self, key: tuple[str, ...]) -> Optional[BaseConversation]:
-        if key in self._entries:
-            self._entries.move_to_end(key)
-        return self._entries.get(key)
+        conversation = self._entries.pop(key, None)
+        if conversation is not None:
+            self._entries[key] = conversation
+        return conversation
 
     def set(self, key: tuple[str, ...], conversation: Optional[BaseConversation]) -> None:
         if conversation is None:
             return
+        self._entries.pop(key, None)
         self._entries[key] = conversation
-        self._entries.move_to_end(key)
         while len(self._entries) > self.MAX_ENTRIES:
-            self._entries.popitem(last=False)
+            del self._entries[next(iter(self._entries))]
 
 
 class Api:
@@ -1528,7 +1531,7 @@ class Api:
         """Load a page and convert it to Markdown, or return an error response."""
         # FastAPI strips the query string from the {url:path} parameter,
         # so re-attach it from the incoming request when present.
-        query_string = request.url.query
+        query_string = raw_query(request.scope)
         if query_string:
             url = f"{url}{'&' if '?' in url else '?'}{query_string}"
         if not url.startswith(("http://", "https://")):
@@ -3517,7 +3520,8 @@ class Api:
                 return ErrorResponse.from_message(
                     "Request body too large", HTTP_413_CONTENT_TOO_LARGE
                 )
-            target_url = f"{path}?{request.url.query}" if request.url.query else path
+            query = raw_query(request.scope)
+            target_url = f"{path}?{query}" if query else path
             try:
                 target_host = (urlsplit(target_url).hostname or "").lower()
             except ValueError:

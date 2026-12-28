@@ -57,6 +57,7 @@ public final class ContainerActivity extends Activity {
     private static final int NOTIFICATION_REQUEST = 3301;
     private static final int MOBILE_MCP_CAMERA_REQUEST = 3302;
     private static final int FILE_CHOOSER_REQUEST = 3303;
+    private static final int DOWNLOADS_REQUEST = 3304;
 
     private ValueCallback<Uri[]> filePathCallback;
     private Uri cameraImageUri;
@@ -216,6 +217,40 @@ public final class ContainerActivity extends Activity {
         AppUpdater.onResume(this);
     }
 
+    /** Let the container use the phone's Download folder. */
+    private void openDownloadsAccess() {
+        if (DownloadsAccess.granted(this)) {
+            showDownloadsState();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Use the Download folder?")
+                .setMessage("Programs in the container, including AI agents, can then read, "
+                        + "change and delete the files in the phone's Download folder.\n\n"
+                        + (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            ? "Android only offers this as \"All files access\". G4F passes "
+                                + "nothing but the Download folder to the container."
+                            : "Android asks for access to all files. G4F passes nothing but the "
+                                + "Download folder to the container."))
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Continue", (dialog, which) ->
+                        DownloadsAccess.request(this, DOWNLOADS_REQUEST))
+                .show();
+    }
+
+    private void showDownloadsState() {
+        Toast.makeText(this, DownloadsAccess.granted(this)
+                ? "Downloads are in " + DownloadsAccess.CONTAINER_PATH
+                    + " in new terminals. Tap Stop, then API or Desktop, to use them there too."
+                : "No access to the Download folder", Toast.LENGTH_LONG).show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == DOWNLOADS_REQUEST) showDownloadsState();
+    }
+
     private void requestNotificationsIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -264,6 +299,7 @@ public final class ContainerActivity extends Activity {
                 confirmInstall(desktopCheckBox.isChecked())));
         actions.addView(button("Classic", v ->
                 startActivity(new Intent(this, dev.g4f.android.MainActivity.class))));
+        actions.addView(button("Downloads", v -> openDownloadsAccess()));
         actions.addView(button("Update", v -> AppUpdater.checkManually(this)));
         actions.addView(button("Stop", v -> closeAll()));
         HorizontalScrollView actionScroller = new HorizontalScrollView(this);
@@ -995,7 +1031,8 @@ public final class ContainerActivity extends Activity {
      *  A second tap while the files are installing or the setup script is
      *  still downloading CPython used to reset the rootfs and start over,
      *  which looks exactly like provisioning that never finishes. Block that
-     *  window and confirm an intentional reinstall of a ready container. */
+     *  window and confirm every reinstall that deletes an existing container,
+     *  also a broken one. */
     private void confirmInstall(final boolean withDesktop) {
         if (!bound || service == null) {
             Toast.makeText(this, "Container service is not ready yet", Toast.LENGTH_SHORT).show();
@@ -1007,12 +1044,13 @@ public final class ContainerActivity extends Activity {
                     Toast.LENGTH_LONG).show();
             return;
         }
-        if (service.isReady()) {
+        if (service.hasContainer()) {
             new AlertDialog.Builder(this)
                     .setTitle("Reinstall container?")
                     .setMessage("This deletes the current Debian container, the g4f-go Python "
-                            + "runtime and all installed packages, then downloads and provisions "
-                            + "everything again. Continue?")
+                            + "runtime, all installed packages and all files in it, then downloads "
+                            + "and provisions everything again. It is not needed after an app "
+                            + "update. Continue?")
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Reinstall", (dialog, which) -> {
                         if (bound && service != null) service.install(withDesktop);
@@ -1540,6 +1578,8 @@ public final class ContainerActivity extends Activity {
                 filePathCallback = null;
             }
             cameraImageUri = null;
+        } else if (requestCode == DOWNLOADS_REQUEST) {
+            showDownloadsState();
         } else {
             super.onActivityResult(requestCode, resultCode, data);
         }

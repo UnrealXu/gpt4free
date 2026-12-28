@@ -17,7 +17,7 @@ from aiohttp import (
     FormData as FormData,
     TraceConfig,
 )
-from typing import AsyncIterator, Any, Callable, Optional, Union
+from typing import AsyncIterator, Any, Callable, Optional, Union, cast
 
 from .defaults import DEFAULT_HEADERS, has_brotli
 from .tracking import start_request
@@ -180,6 +180,10 @@ class HttpProxyConnector(TCPConnector):
         return await super().connect(req, traces, timeout)
 
 
+# Bound here: inside StreamResponse the name "json" is also its method.
+_json_loads: Callable[[str], Any] = json.loads
+
+
 class StreamResponse(ClientResponse):
     async def iter_lines(self) -> AsyncIterator[bytes]:
         async for line in self.content:
@@ -193,7 +197,7 @@ class StreamResponse(ClientResponse):
         self,
         *,
         encoding: Optional[str] = None,
-        loads: Callable[[str], Any] = json.loads,
+        loads: Callable[[str], Any] = _json_loads,
         content_type: Optional[str] = None,
     ) -> Any:
         return await super().json(
@@ -310,5 +314,5 @@ def get_connector(
         if scheme == "socks5h":
             proxy = "socks5://" + proxy.split("://", 1)[1]
             rdns = True
-        return ProxyConnector.from_url(proxy, rdns=rdns, ssl=ssl_arg)
+        return cast(BaseConnector, ProxyConnector.from_url(proxy, rdns=rdns, ssl=ssl_arg))
     raise ValueError(f"Unsupported proxy scheme: {scheme}")
